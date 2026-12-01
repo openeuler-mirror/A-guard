@@ -84,3 +84,11 @@ class TestOperatorEdgeCases:
     )
     def test_unknown_operator_never_matches(self, x_version, y_version):
         assert CompareVersion.vr_compare(x_version, "NE", y_version) is False
+
+
+@pytest.mark.parametrize("prefix", ["", "ACC-", "kernel_livepatch-"])
+def test_version_extension_takes_precedence_over_release(prefix):
+    older = prefix + "1.0-9"
+    newer = prefix + "1.0.1-1"
+    assert CompareVersion.vr_compare(newer, "LE", older) is False
+    assert CompareVersion.vr_compare(older, "LT", newer) is True

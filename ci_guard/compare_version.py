@@ -18,46 +18,33 @@ import re
 class CompareVersion:
     @staticmethod
     def vr_compare(x_version, comparison_operator, y_version):
-        def normalize_version(version):
-            if "-" not in version:
-                version = re.split("-", version)[0]
+        def fields(version):
             if ":" not in version:
                 version = "0:" + version
-            return version
+            return version.split("-")
 
-        def split_version(version):
-            return re.split(r"\.|\:|\-", version)
+        def compare_field(left, right):
+            left_parts = re.split(r"[.:]", left)
+            right_parts = re.split(r"[.:]", right)
+            for x, y in zip(left_parts, right_parts):
+                if x == y:
+                    continue
+                if x.isdigit() and y.isdigit() and not x.startswith("0") and not y.startswith("0"):
+                    x, y = int(x), int(y)
+                if x != y:
+                    return 1 if x > y else -1
+            return len(left_parts) - len(right_parts)
 
-        x_version = normalize_version(x_version)
-        y_version = normalize_version(y_version)
+        left, right = fields(x_version), fields(y_version)
+        for x_field, y_field in zip(left, right):
+            order = compare_field(x_field, y_field)
+            if order:
+                break
+        else:
+            order = len(left) - len(right)
 
-        version_array_x = split_version(x_version)
-        version_array_y = split_version(y_version)
-
-        len_min = min(len(version_array_x), len(version_array_y))
-        if version_array_x == version_array_y:
-            if comparison_operator in ('EQ', 'GE', 'LE'):
-                return True
-            return False
-
-        for i in range(len_min):
-            x = version_array_x[i]
-            y = version_array_y[i]
-
-            if x.isdigit() and y.isdigit():
-                if not x.startswith("0") and not y.startswith("0"):
-                    x = int(x)
-                    y = int(y)
-
-            if x == y:
-                continue
-            if x > y and comparison_operator in ('GT', 'GE') or \
-                    x < y and comparison_operator in ('LT', 'LE'):
-                return True
-            return False
-
-        # If the numbers of the same length are equal
-        if len(version_array_x) > len_min and comparison_operator in ('GT', 'GE') or \
-                len(version_array_y) > len_min and comparison_operator in ('LT', 'LE'):
-            return True
-        return False
+        if order < 0:
+            return comparison_operator in ("LT", "LE")
+        if order > 0:
+            return comparison_operator in ("GT", "GE")
+        return comparison_operator in ("EQ", "LE", "GE")
