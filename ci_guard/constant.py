@@ -50,6 +50,9 @@ OS_VARIANR_MAP = {"openEuler-22.03-LTS-SP1": "openEuler:22.03-LTS-Next",
                   "openEuler-24.03-LTS-SP4": "openEuler:24.03-LTS-SP4",
                   "openEuler-26.09": "openEuler:26.09-DevStation",
                   "openEuler-26.09-DevStation": "openEuler:26.09-DevStation",
+                  "openEuler-24.03-LTS-SP5": "openEuler:24.03-LTS-SP5",
+                  "openEuler-24.03-LTS-SP6": "openEuler:24.03-LTS-SP6",
+                  "openEuler-24.03-LTS-SP7": "openEuler:24.03-LTS-SP7",
                   "master": "openEuler:mainline"}
 
 BOOTSTRAP_MAP = config.bootstrap_nodes or {}
