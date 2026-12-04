@@ -616,8 +616,8 @@ function fetch_support_arch_from_server() {
 function main_build() {
     trap clean_secrets EXIT
     require_code_tokens
-    # 清理上一轮跳过标记；本架构无需构建时写入，供 install/verify 短路。
-    rm -f "${WORKSPACE}/.ci_skip_build"
+    # 清理上一轮跳过/失败标记；本架构无需构建或构建失败时写入，供 install/verify 短路。
+    rm -f "${WORKSPACE}/.ci_skip_build" "${WORKSPACE}/.ci_build_failed"
     # Jenkins 从文件服务器拉取；Action 已由 build_entry.sh 还原，跳过下载。
     if [[ -z "${ACTION_PIPELINE_URL:-}${ACTION_RUN_NUMBER:-}" ]]; then
         fetch_support_arch_from_server
@@ -662,7 +662,11 @@ function main_build() {
     # 构建入口评论；Action 环境由 print_job 内部跳过。
     print_job
 
-    check_single_build
+    if ! check_single_build; then
+        # 构建失败没有完整 rpm 产物，写标记供 verify 跳过依赖构建产物的 license/oecp/abi 检查
+        : >"${WORKSPACE}/.ci_build_failed"
+        return 1
+    fi
 }
 
 # 安装检查阶段：不读凭证、不写 config、不发评论、不上传。
@@ -675,6 +679,7 @@ function main_install() {
 }
 
 # 校验阶段：license 检查、oecp/abi 比对、统一上传；license 失败计入返回码。
+# build 失败时 license（EBS 仓库源）与 oecp/abi 均依赖构建产物，统一跳过，仅上传评论。
 function main_verify() {
     if [[ -f "${WORKSPACE}/.ci_skip_build" ]]; then
         echo "============ 检测到构建跳过标记，跳过 verify 检查 ============"
@@ -683,6 +688,14 @@ function main_verify() {
     # verify 是独立进程，需重新计算派生路径。
     repo_owner_judge
     local verify_rc=0
+    if [[ -f "${WORKSPACE}/.ci_build_failed" ]]; then
+        # license 的 repo 源来自 build 阶段生成的 ci-tools.repo（EBS 工程仓库），
+        # 构建失败时仓库为空/不全，license 与 oecp/abi 都无意义；
+        # 失败评论在 build 阶段已上传，这里兜底重传一次，上传失败不改变结果。
+        echo "============ 检测到构建失败标记，跳过 license/oecp/abi 检查 ============"
+        scp_remote_service || echo "warn: 构建失败评论上传失败，忽略"
+        return 0
+    fi
     check_license || verify_rc=1
     compare_difference
     upload_install_log || echo "warn: install log upload failed, continue"
