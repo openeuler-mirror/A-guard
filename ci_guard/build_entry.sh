@@ -112,6 +112,8 @@ if [[ -n "${variant}" ]]; then
         # 留存跳过原因供 artifact 收集（upload-artifact 的 *.log 通配），避免空目录上传失败
         echo "$(date '+%F %T') branch ${tbranch} not in support_64k_branch, skip variant=${variant} build" \
             >>"${ACTION_WORKSPACE}/skip_variant.log"
+        # 与 Jenkins 侧一致：写跳过标记，install/verify 检测后直接短路，避免空跑
+        : >"${ACTION_WORKSPACE}/.ci_skip_build"
         exit 0
     fi
 fi
@@ -164,6 +166,10 @@ case "${phase}" in
     "" | --phase=build)
         echo "${BUILD_RC}" >"${ACTION_WORKSPACE}/records-course/${repo}_${prid}_${arch}${variant_suffix}_build_rc" ||
             echo "build_rc 文件写入失败，忽略（不影响 build 结果）"
+        # build 失败（含编译前的基础设施失败）打标记，供 verify 跳过依赖构建产物的 license/oecp/abi 检查
+        if [[ ${BUILD_RC} -ne 0 ]]; then
+            : >"${ACTION_WORKSPACE}/.ci_build_failed"
+        fi
         ;;
     *)
         echo "phase=${phase}，跳过 build_rc 写入（避免覆盖 build 阶段结果）"

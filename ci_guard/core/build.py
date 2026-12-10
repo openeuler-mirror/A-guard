@@ -1142,7 +1142,12 @@ class EbsBuildVerify(BuildMeta):
                 break
         
         # Add current ground project to the list
-        if ground_project_name not in matched_ground_projects:
+        if repo_type == "multi-version":
+            # Multi-Version 分支：当前工程优先，地基工程原有列表追加到末尾
+            if ground_project_name in matched_ground_projects:
+                matched_ground_projects.remove(ground_project_name)
+            matched_ground_projects.insert(0, ground_project_name)
+        elif ground_project_name not in matched_ground_projects:
             matched_ground_projects.append(ground_project_name)
         
         logger.info(f"Using ground_projects: {matched_ground_projects}")
