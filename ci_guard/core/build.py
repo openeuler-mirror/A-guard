@@ -212,6 +212,88 @@ class BuildMeta(metaclass=ABCMeta):
             return []
         return [self._map_variant_package(p) for p in target_packages]
 
+    def _record_partial_build(self, process_record, target_packages, build_results):
+        """
+        Record the spec-level split of build results when only part of the
+        changed specs built successfully, so the build comment can render a
+        per-spec result note row.
+
+        Args:
+            process_record: ProcessRecords of the current package/PR
+            target_packages: changed spec-level package names
+            build_results: per-package build results; single build is a list of
+                {package, result}, multi build is a dict of
+                {package: {build_result, log_url}}
+        """
+        # 单包构建为 list，多包构建为 dict；统一归一化为 {package, result} 列表，
+        # 避免两种结果结构不一致导致静默丢失备注数据
+        if isinstance(build_results, dict):
+            build_results = [
+                {"package": package, "result": detail.get("build_result")}
+                for package, detail in build_results.items()
+                if isinstance(detail, dict)
+            ]
+        elif not isinstance(build_results, list):
+            logger.warning(
+                "Unexpected build results type for partial build record: %s",
+                type(build_results).__name__,
+            )
+            return
+
+        result_map = {
+            item.get("package"): item.get("result")
+            for item in build_results
+            if isinstance(item, dict) and item.get("package")
+        }
+        success_packages, failed_packages, no_result_packages = [], [], []
+        for package in target_packages:
+            mapped_package = self._map_variant_package(package)
+            if mapped_package not in result_map:
+                no_result_packages.append(package)
+                continue
+            result = result_map[mapped_package]
+            if result == "success":
+                success_packages.append(package)
+            elif result != "excluded":
+                # failed/unknown/unresolvable 等一律按失败展示，
+                # 与 current_result 的判定口径保持一致
+                failed_packages.append(package)
+
+        # 无任何 target 命中结果时，无法区分"映射问题"与"确实无产出"，
+        # 保持原有展示，不写备注数据
+        matched_packages = len(target_packages) - len(no_result_packages)
+        if matched_packages == 0:
+            logger.warning(
+                "None of target packages matched build results, "
+                "skip partial build record: %s",
+                target_packages,
+            )
+            return
+
+        # 全成功（含全部 excluded）保持原展示；
+        # 全失败且均有结果也保持原展示。其余情况记录备注：
+        # 部分成功、或存在"有 target 但无结果"的包
+        if not (failed_packages or no_result_packages):
+            return
+        if not (success_packages or no_result_packages):
+            return
+
+        process_record.update_check_options(
+            steps="build_partial_success",
+            check_result=dict(
+                # arch/multiple 仅用于问题排查，注释渲染只消费下面三个包列表
+                arch=self.arch,
+                multiple=self.multiple,
+                packages=success_packages,
+                failed_packages=failed_packages,
+                no_result_packages=no_result_packages,
+            ),
+        )
+        logger.info(
+            f"Partial build success recorded, success: {success_packages}, "
+            f"failed: {failed_packages}, no result: {no_result_packages}"
+        )
+
 
 class EbsBuildVerify(BuildMeta):
     """
@@ -1470,6 +1552,11 @@ class EbsBuildVerify(BuildMeta):
                 process_record.update_check_options(
                     steps="target_packages",
                     check_result=dict(packages=target_packages),
+                )
+                self._record_partial_build(
+                    process_record,
+                    target_packages,
+                    package_build_results,
                 )
         return check_result
 

@@ -116,7 +116,7 @@ class ProcessRecords:
         :param check_result: check result
         """
         # Metadata keys that bypass step validation and progress tracking
-        metadata_keys = {"pr_link_reult", "target_packages"}
+        metadata_keys = {"pr_link_reult", "target_packages", "build_partial_success"}
         if steps not in metadata_keys and steps not in self.steps:
             raise ValueError(f"The {steps} step does not exist in ci check.")
         content = self.content
