@@ -11,19 +11,26 @@
 # See the Mulan PSL v2 for more details.
 # ******************************************************************************/
 import os
-import json
-import re
-import yaml
-from pathlib import Path
-from api.atomgit import Atomgit
-from logger import logger
-from command import command
-from core import (
-    extract_repo_pull,
-    ProcessRecords,
-)
+import shutil
+
 import constant
+from api.atomgit import Atomgit
+from api.eulermaker import EulermakerApi, EulerMakerApiError
+from command import command
 from conf import config
+from logger import logger
+
+from core import (
+    ProcessRecords,
+    ebs_adapter,
+    extract_repo_pull,
+)
+from core.ebs_project import (
+    load_build_ids,
+    load_build_projects,
+    resolve_install_repos_for_projects,
+)
+
 from .pull_link import Pull
 
 
@@ -47,31 +54,11 @@ class InstallBase:
         self._ignore = ignore
 
     @property
-    def project(self):
-        variant_part = f":{self._variant}" if self._variant else ""
-        if self._platform:
-            return f"{self._platform}:{config.branch}:{self._arch}{variant_part}:{self._repo}:{self._pull}"
-        else:
-            return f"{config.branch}:{self._arch}{variant_part}:{self._repo}:{self._pull}"
-
-    @property
     def platform_tail(self):
         if self._platform == "github":
             return "-github"
         else:
             return ""
-
-    @staticmethod
-    def json_loads(json_str):
-        """
-        Json data loading
-        :param json_str: json content
-        """
-        try:
-            return json.loads(json_str)
-        except json.JSONDecodeError as error:
-            logger.error(f"Json load error: {error}")
-            raise ValueError(error)
 
     def _get_target_packages(self):
         """
@@ -190,19 +177,65 @@ class InstallBase:
         logger.info(f"CURRENT RESULT:{current_result}")
         return current_result
 
+    def _record_download_failure(self, rpms, multiple, packages=None):
+        """
+        Record install failure when built rpms cannot be downloaded.
+        Without this the records-course keeps only the build step and the PR
+        comment silently loses the install conclusion.
+        """
+        keys = list(packages or rpms or [self._repo])
+        if multiple:
+            detail = {
+                package: dict(
+                    install_result="failed",
+                    sig=None,
+                    log_url=self.log,
+                    commitor=None,
+                )
+                for package in keys
+            }
+            return self._record(detail, "multi_install_check")
+        detail = [
+            dict(
+                arch=self._arch,
+                package=package,
+                result="failed",
+                log_url=self.log,
+                install_time=None,
+            )
+            for package in keys
+        ]
+        return self._record(detail, "single_install_check")
+
     def _multiple_install_check(
         self, rpms, archive_rpms: list = None, install_cmd_failed: bool = False
     ):
         installed_result = dict()
-        _, failed = self.installed_checked()
+        successful, failed = self.installed_checked()
         archive_rpms.extend([rpm for rpm, _ in rpms.items()])
 
         installed_failed_rpms = dict()
         repo_rpm_map = self.repo_rpm_map()
         for package in archive_rpms:
             atomgit_api = Atomgit(repo=package)
-            binary_rpms = repo_rpm_map.get(package, set())
-            status = "success" if not binary_rpms.intersection(failed) else "failed"
+            binary_rpms = repo_rpm_map.get(package)
+            if binary_rpms is not None:
+                # 归档包直接以包名记录安装结果，已构建包以 rpm 名记录，两者都要看
+                install_failed = bool(binary_rpms.intersection(failed)) or (
+                    package in failed
+                )
+                status = "failed" if install_failed else "success"
+            elif package in failed:
+                status = "failed"
+            elif package in successful:
+                status = "success"
+            else:
+                # 既没有下载记录也没有安装记录：不能默认放行，否则产物缺失会漏检
+                logger.error(
+                    f"Package {package} has no download/install record, "
+                    f"treat as failed. log: {self.log}"
+                )
+                status = "failed"
             if install_cmd_failed:
                 logger.error(
                     f"install.sh exited non-zero before/during installation, "
@@ -390,15 +423,17 @@ class InstallBase:
             return
         # update repo
         logger.info("=======================Start updating the repo source files=====================")
-        yaml_path = Path(__file__).parents[1].joinpath("conf", "config.yaml")
-        with open(yaml_path, encoding="utf-8") as file:
-            content = yaml.load(file.read(), Loader=yaml.SafeLoader)
-            build_id = content["build_id"]
-            logger.info(f"build_id:{build_id}")
-            unifybuild = UnifyBuildInstallVerify()
-            if not unifybuild.update_repo(build_id, self.project):
-                logger.error("repo error")
-                return
+        build_ids = load_build_ids()
+        logger.info(f"build_ids:{build_ids}")
+        if not self.update_repo(build_ids):
+            logger.error("Failed to generate the install repo source, skip install check")
+            # 安装源缺失属于门禁失败：必须落安装结论，避免评论里缺少 install 结果
+            self._record_download_failure(
+                {self._repo: self._pull},
+                multiple,
+                packages=list(packages) if multiple else None,
+            )
+            return False
         logger.info("=============Update repo source successful=============")
         # install.sh install_rpms 非零退出（如环境异常中止）时，必须传导为检查失败，
         # 避免"无安装记录 → failed 集合为空 → 误判成功"
@@ -457,9 +492,26 @@ class InstallBase:
 
         if download_rpms:
             logger.info(f"download rpms:{download_rpms}")
-            self._download_rpms(
-                download_rpms, target_packages=target_packages if not multiple else None
-            )
+            if self._all_builds_excluded():
+                # 所有 Build 均因架构不支持被 excluded：按设计没有产物，
+                # install/oecp 不适用，不能按“下载失败”判门禁失败
+                logger.info(
+                    f"All builds are excluded for arch {self._arch}, skip install check"
+                )
+                return True
+            if not self._download_rpms(
+                target_packages=packages_to_check if not multiple else None
+            ):
+                logger.error(
+                    "Failed to download the built rpm packages, skip install check"
+                )
+                # 下载失败也要落安装结论，避免评论里缺少 install 结果
+                self._record_download_failure(
+                    download_rpms,
+                    multiple,
+                    packages=packages if multiple else packages_to_check,
+                )
+                return False
             # Install the rpm compiled by the test project
             code, _, error = command(
                 cmds=[
@@ -490,129 +542,97 @@ class InstallBase:
 
 class UnifyBuildInstallVerify(InstallBase):
     """
-    Unify build install verify. Use the ccb command to configure the repo source and
-    download the built binary package to pass dnf installation check
+    共享工程 single 构建的安装验证：
+    - 产物从每个 Build 的 Job artifacts 下载（按 build_id 各自所属工程查询）；
+    - 安装依赖源来自 conf/eulermaker_projects.yaml 的分组配置，
+      不再读取工程的 BuildInfo.spec.bootstrapRepos。
     """
 
     def __init__(self, arch=None, target_branch=None, ignore=False, variant=None) -> None:
         super().__init__(arch, target_branch, ignore, variant)
+        self._ebs = EulermakerApi()
+        self._build_ids = []
+        self._build_projects = {}
 
-    @staticmethod
-    def _load_repos(out_repo):
-        repos = UnifyBuildInstallVerify.json_loads(out_repo)
-        repo_list = [repo["_source"].get("rpm_repo") for repo in repos]
-        return list(set(repo_list))
+    def _resolve(self, url):
+        return ebs_adapter.resolve_artifact_url(url, self._ebs.gateway).rstrip("/")
 
-    def _get_repos(self, repo_ids):
-        repos = dict()
-        for repo_id in repo_ids:
-            cmds = f"ccb select rpm_repos repo_id={repo_id} architecture={self._arch} -f rpm_repo_path"
-            code, cmd_out, error = command(cmds=cmds.split(), console=False)
-            if code:
-                logger.error(
-                    f"Failed to get the project repo source,command: {cmds} error: {error}"
-                )
-                raise ValueError()
-            repo = UnifyBuildInstallVerify.json_loads(cmd_out)
-            repos[repo_id] = repo[-1]["_source"]["rpm_repo_path"]
-        return repos
-
-    def _get_emsx(self, project):
-        cmds = f"ccb select projects os_project={project}"
-        code, cmd_out, error = command(cmds=cmds.split(), console=False)
-        if code:
-            logger.error(
-                f"Failed to get the project info,command: {cmds} error: {error}"
+    def _project_of(self, build_id):
+        """
+        取某个 Build 所属工程（build 阶段按包所属分组落盘到 conf/config.yaml）。
+        """
+        project = self._build_projects.get(str(build_id))
+        if not project:
+            raise RuntimeError(
+                f"No EulerMaker project recorded for build {build_id}: "
+                "conf/config.yaml build_projects is missing"
             )
-            raise ValueError()
-        repo = UnifyBuildInstallVerify.json_loads(cmd_out)
-        try:
-            emsx = repo[-1]["_source"]["emsx"]
-        except (KeyError, IndexError):
-            emsx = "ems1"
+        return project
 
-        try:
-            bootstrap_repo = repo[-1]["_source"]["bootstrap_rpm_repo"]
-            if not bootstrap_repo:
-                bootstrap_repo = []
-        except (KeyError, IndexError):
-            logger.info("bootstrap_rpm_repo not exist")
-            bootstrap_repo = []
-        logger.info("emsx = %s", emsx)
+    def _repo_baseurl(self, url):
+        """
+        补全安装源 baseurl：支持 {arch} 占位符，否则在末尾追加 /{arch}。
+        """
+        url = self._resolve(url)
+        if not url:
+            return url
+        if "{arch}" in url:
+            return url.replace("{arch}", self._arch)
+        return f"{url.rstrip('/')}/{self._arch}"
 
-        return emsx, bootstrap_repo
-
-    def _get_repo_id(self, build_id):
-        ground_project_repo = {}
-        cmds = f"ccb select builds build_id={build_id} -f repo_id,ground_projects"
-        code, out, error = command(cmds=cmds.split(), console=False)
-        logger.info("the cmd is {} and the out is {}".format(cmds, out))
-        if code:
-            logger.error(f"Failed to get the repo id,command: {cmds} error: {error}.")
-            raise ValueError()
-        build = UnifyBuildInstallVerify.json_loads(out)
-        try:
-            project_repo = build[0]["_source"]
-            project_repo_id = project_repo["repo_id"]
-            for ground_project in project_repo["ground_projects"]:
-                ground_project_repo_id = ground_project["repo_id"]
-                ground_project_emsx = ground_project["emsx"]
-                ground_project_repo[ground_project_repo_id] = ground_project_emsx
-        except (KeyError, IndexError):
-            raise ValueError()
-        return project_repo_id, ground_project_repo
-  
-    def get_bootstrap_repo(self, bootstrap_repo):
+    def get_repo_content(self, repos):
+        """
+        Generate the dnf repo sections for the configured install dependency repos.
+        """
         repo_content = ""
-        bootstrap_pattern = "|".join(re.escape(k) for k in constant.BOOTSTRAP_MAP)
-        for repos in bootstrap_repo:
-            repo_url = repos.get("repo")
-            ebs_server = f"{config.ebs_server}/api"
-            ip_port_result = re.match(bootstrap_pattern, repo_url)
-            if ip_port_result:
-                ip_port = ip_port_result.group(0)
-                bootstrap_emsx = constant.BOOTSTRAP_MAP.get(ip_port)
-                repo_url = repo_url.replace(ip_port, f"{ebs_server}/{bootstrap_emsx}")
+        for index, url in enumerate(repos or [], start=1):
+            baseurl = self._repo_baseurl(url)
+            if not baseurl:
+                continue
+            name = f"gate-{index}"
             repo_content += f"""
-[bootstrap_{repos.get("name")}]
-name=bootstrap_{repos.get("name")}
-baseurl={repo_url}/{self._arch}
+[{name}]
+name={name}
+baseurl={baseurl}
 enabled=1
 gpgcheck=0
 """
         return repo_content
 
-    def update_repo(self, build_id, os_project):
+    def update_repo(self, build_ids):
         """
-        Generate the repo source
-        :param branch: Warehouse branch
+        Generate the repo source for installation.
+
+        安装依赖源完全来自 conf/eulermaker_projects.yaml：按本轮每个 Build 所属分组
+        （everything / epol / factory）取并集，不再读取工程的
+        BuildInfo.spec.bootstrapRepos。single 构建没有 RpmRepo，本轮产物另由
+        Job artifacts 下载后生成本地仓。
         """
-        repo_ids = []
-        try:
-            project_repo_id, ground_project_repo_id = self._get_repo_id(
-                build_id=build_id
-            )
-            repo_ids.append(project_repo_id)
-            repo_ids.extend(ground_project_repo_id.keys())
-            repos = self._get_repos(repo_ids=repo_ids)
-            logger.info("ground_project_repo_id = %s", ground_project_repo_id)
-        except (ValueError, IndexError, KeyError) as ebs_error:
-            logger.error(ebs_error)
+        if isinstance(build_ids, str):
+            build_ids = [build_ids]
+        self._build_ids = list(build_ids or [])
+        self._build_projects = load_build_projects()
+        if not self._build_ids:
+            logger.error("No build ids available for repo configuration")
             return False
 
-        repo_content = ""
-        emsx, bootstrap_repo = self._get_emsx(os_project)
-        for project, repo in repos.items():
-            emsx = ground_project_repo_id.get(project, emsx)
-            repo_content += f"""
-[{project}]
-name={project}
-baseurl={config.ebs_server}/api/{emsx}{repo}
-enabled=1
-gpgcheck=0
-"""
-        bootstrap_repo_content = self.get_bootstrap_repo(bootstrap_repo)
-        repo_content += bootstrap_repo_content
+        try:
+            projects = [self._project_of(build_id) for build_id in self._build_ids]
+            repos = resolve_install_repos_for_projects(self._target_branch, projects)
+        except RuntimeError as error:
+            logger.error(f"Failed to resolve install repos: {error}")
+            return False
+        if not repos:
+            logger.error(
+                f"No install repo configured for branch {self._target_branch} "
+                f"(projects: {sorted(set(projects))})"
+            )
+            return False
+        logger.info(
+            f"Install repos for projects {sorted(set(projects))}: {repos}"
+        )
+
+        repo_content = self.get_repo_content(repos)
 
         try:
             with open(
@@ -625,63 +645,196 @@ gpgcheck=0
             logger.error(error)
             return False
 
-    def _download_package_full(self, package):
+    @staticmethod
+    def _append_repo_rpm_map(map_key, filename):
+        log_dir = os.path.join(constant.PROJECT_WORK_DIR, "install-logs")
+        os.makedirs(log_dir, exist_ok=True)
+        right_rpm = os.path.basename(filename).rsplit("-", 2)[0]
+        with open(
+            os.path.join(log_dir, "repo-rpm-map"), "a", encoding="utf-8"
+        ) as file:
+            file.write(f"{map_key}:{right_rpm}\n")
+
+    def _build_excluded(self, build_id):
         """
-        Full download the whole repo's rpm package.
-        :param package: repo name
+        Whether every spec of the Build was excluded because the current arch
+        is unsupported; such Builds produce no rpm by design.
         """
-        cmds = [
-            "bash", self.install_cmds, "ccb_download_binarys",
-            self.project, package, self._arch, self._variant or "",
-        ]
-        code, _, error = command(
-            cmds=cmds,
-            cwd=constant.DOWNLOAD_RPM_DIR,
+        try:
+            project = self._project_of(build_id)
+            build_info = self._ebs.get_build_info_or_none(project, build_id)
+        except (EulerMakerApiError, RuntimeError) as error:
+            logger.warning(f"Failed to get BuildInfo for build {build_id}: {error}")
+            return False
+        spec_results = ((build_info or {}).get("status") or {}).get(
+            "specResults"
+        ) or {}
+        if not isinstance(spec_results, dict) or not spec_results:
+            return False
+        # 106 为适配层映射出的 EXCLUDED（ArchUnsupported）
+        return all(
+            ebs_adapter.to_legacy_package_status(
+                (result or {}).get("status")
+            ) == 106
+            for result in spec_results.values()
         )
-        if code:
-            logger.warning(
-                f"Failed to download the rpm package,project: {self.project} package: {package} error detail: {error}."
-            )
 
-    def _download_package_by_specs(self, package, target_packages):
+    def _all_builds_excluded(self):
         """
-        Spec-level download for a package; fallback to full download on any spec failure.
-        :param package: repo name
-        :param target_packages: target package names of the current repo
+        Whether every triggered Build is excluded for the current arch.
+        Such Builds produce no rpm by design, so install check should be skipped.
         """
-        for pkg in target_packages:
-            variant_package = self._map_variant_package(pkg)
-            logger.info(f"Downloading spec-level package: {package}:{variant_package}")
-            cmds = [
-                "bash", self.install_cmds, "ccb_download_binarys",
-                self.project, package, self._arch, self._variant or "", variant_package,
-            ]
-            code, _, error = command(
-                cmds=cmds,
-                cwd=constant.DOWNLOAD_RPM_DIR,
-            )
-            if code:
-                logger.warning(
-                    f"Spec-specific download failed for {variant_package} in {package}: {error}"
+        if not self._build_ids:
+            return False
+        return all(self._build_excluded(build_id) for build_id in self._build_ids)
+
+    def _download_from_job_artifacts(self, specs=None):
+        count = 0
+        failures = 0
+        for build_id in self._build_ids:
+            build_count = 0
+            try:
+                project = self._project_of(build_id)
+                jobs = self._ebs.list_build_jobs(project, build_id)
+            except (EulerMakerApiError, RuntimeError) as error:
+                logger.error(f"Failed to list jobs for build {build_id}: {error}")
+                failures += 1
+                continue
+            for job in jobs:
+                job_name = (job.get("metadata") or {}).get("name")
+                if not job_name:
+                    continue
+                payload = ebs_adapter.parse_job_payload(job)
+                labels = (job.get("metadata") or {}).get("labels") or {}
+                package_name = (
+                    payload.get("package_name")
+                    or labels.get("ebs.io/package-name")
+                    or ""
                 )
-                logger.warning(f"Fallback to full download for {package}")
-                self._download_package_full(package)
-                return
+                try:
+                    artifacts = self._ebs.list_job_artifacts(project, job_name)
+                except EulerMakerApiError as error:
+                    # 部分 Job（如准备/校验类）可能没有产物列表，不能直接判失败；
+                    # 真正的产物缺失由最终下载数量与 rpm 下载失败数兜底
+                    logger.warning(
+                        f"Failed to list artifacts for job {job_name}: {error}"
+                    )
+                    continue
+                for artifact in artifacts:
+                    filename = artifact.get("fileName") or ""
+                    # 源码包不需要安装，只下载二进制 rpm
+                    if not filename.endswith(".rpm") or filename.endswith(
+                        ".src.rpm"
+                    ):
+                        continue
+                    if not (
+                        filename.endswith(f".{self._arch}.rpm")
+                        or filename.endswith(".noarch.rpm")
+                    ):
+                        continue
+                    map_key = package_name or self._repo
+                    if specs:
+                        # 按 spec 名长度倒序匹配，避免 foo 抢先命中 foo-bar 的 rpm
+                        for spec in sorted(specs, key=len, reverse=True):
+                            if filename.startswith(f"{spec}-"):
+                                map_key = spec
+                                break
+                    dest = os.path.join(constant.DOWNLOAD_RPM_DIR, filename)
+                    try:
+                        if not os.path.exists(dest):
+                            self._ebs.download_artifact(
+                                project,
+                                job_name,
+                                artifact.get("id"),
+                                dest,
+                            )
+                    except EulerMakerApiError as error:
+                        logger.error(
+                            f"Failed to download artifact {filename}: {error}"
+                        )
+                        failures += 1
+                        continue
+                    self._append_repo_rpm_map(map_key, filename)
+                    count += 1
+                    build_count += 1
+            if not build_count:
+                if self._build_excluded(build_id):
+                    # 该架构不支持该 Build 的所有 spec，按设计不会产生产物
+                    logger.info(
+                        f"Build {build_id} is excluded for arch {self._arch}, "
+                        "skip artifact requirement"
+                    )
+                else:
+                    # 单个 Build 完全没有产物时不能静默跳过，否则多包场景会漏检
+                    logger.error(
+                        f"Build {build_id} produced no rpm artifact, mark as failed"
+                    )
+                    failures += 1
+        return count, failures
 
-    def _download_rpms(self, download_rpms: dict, target_packages: list = None):
+    def _download_rpms(self, target_packages: list = None):
         """
-        CCB downloads the generated binary package.
-        :param download_rpms: Rpm to be downloaded, {repo: pr}
-        :param target_packages: optional list of target package names for spec-level download.
-                                Only applied to the current repo; related repos are always
-                                fully downloaded. Fallback to full download on failure.
+        Download built rpms from the Job artifacts of every triggered single build.
+        Returns:
+            bool: 是否所有构建产物都下载成功
         """
         os.makedirs(constant.DOWNLOAD_RPM_DIR, exist_ok=True)
+        if not self._build_ids:
+            logger.error("No build ids available for downloading rpm packages")
+            return False
+        count, failures = self._download_from_job_artifacts(specs=target_packages)
+        if not count:
+            logger.error(
+                f"Failed to download any rpm from builds {self._build_ids}"
+            )
+            return False
+        if failures:
+            # 缺少任意 rpm 都会让安装检查失真，不能让部分下载失败被静默放过
+            logger.error(
+                f"Failed to download {failures} rpm artifact(s) from builds "
+                f"{self._build_ids}"
+            )
+            return False
+        # 同批构建的子包之间互相 Requires 时，需要把 rpms 目录作为本地仓才能解析
+        self._enable_local_repo()
+        return True
 
-        for package, _ in download_rpms.items():
-            # spec 级精准下载仅作用于当前仓（target_packages 只代表当前仓的目标包）；
-            # 关联仓直接全量下载，避免误用当前仓包名导致漏检或无效请求
-            if package == self._repo and target_packages:
-                self._download_package_by_specs(package, target_packages)
-            else:
-                self._download_package_full(package)
+    def _create_local_repo(self):
+        """
+        Generate repodata for downloaded rpms so dnf can resolve dependencies
+        between packages built by this gate.
+        """
+        tool = shutil.which("createrepo_c") or shutil.which("createrepo")
+        if not tool:
+            logger.warning(
+                "createrepo/createrepo_c not found; local built rpms will not "
+                "participate in dependency resolution"
+            )
+            return False
+        code, _, error = command([tool, "-q", constant.DOWNLOAD_RPM_DIR])
+        if code:
+            logger.error(f"Failed to create local rpm repo: {error}")
+            return False
+        return True
+
+    def _enable_local_repo(self):
+        """
+        Append the local rpm repository to ci-tools.repo after repodata is ready.
+        """
+        if not self._create_local_repo():
+            return
+        repo_file = os.path.join(config.workspace, "ci-tools.repo")
+        try:
+            with open(repo_file, "a", encoding="utf-8") as file:
+                file.write(
+                    "\n[built-local]\n"
+                    "name=built-local\n"
+                    f"baseurl=file://{constant.DOWNLOAD_RPM_DIR}\n"
+                    "enabled=1\n"
+                    "gpgcheck=0\n"
+                )
+            logger.info(
+                f"Enabled local rpm repo: file://{constant.DOWNLOAD_RPM_DIR}"
+            )
+        except IOError as error:
+            logger.error(f"Failed to enable local rpm repo: {error}")

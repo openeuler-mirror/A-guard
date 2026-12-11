@@ -1,7 +1,7 @@
 # spec 文件名（不含 .spec 后缀）→ 实际 spec 包名
 # 仅维护已知的不一致情况，未列入的 spec 直接使用文件名，不区分版本分支，映射有误由兜底机制：
 # （1）build阶段如果发现会等所有子包编译完成，判断所有子包的构建状态
-# （2）install阶段如果通过package:spec_name下载失败，会回退通过package进行ccb download
+# （2）install阶段如果通过spec级从RpmRepo下载失败，会回退全量下载或通过Job artifacts下载
 # 格式: spec文件名: 实际包名
 
 opengauss-dcf: DCF
