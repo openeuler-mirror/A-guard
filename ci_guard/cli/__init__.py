@@ -18,6 +18,7 @@ from cli.analysis import diff_analysis
 from cli.pull_link import pull_link
 from cli.download import download_rpm
 from cli.license import license
+from cli.ebs import ebs_health
 from cli.base import CiGroup
 
 
@@ -42,4 +43,5 @@ __all__ = (
     "hotpatch",
     "verify_meta",
     "license",
+    "ebs_health",
 )

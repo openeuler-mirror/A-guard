@@ -21,6 +21,7 @@ from cli import (
     pull_link,
     download_rpm,
     license,
+    ebs_health,
 )
 
 
@@ -75,6 +76,7 @@ class CiGroup(click.Group):
         self.add_command(pull_link)
         self.add_command(download_rpm)
         self.add_command(license)
+        self.add_command(ebs_health)
 
     def main(self, *args, **kwargs):
         """
