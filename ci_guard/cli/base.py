@@ -14,7 +14,6 @@ from functools import update_wrapper
 import click
 from cli import (
     verify_meta,
-    hotpatch,
     build,
     diff_analysis,
     install,
@@ -68,7 +67,6 @@ class CiGroup(click.Group):
 
     def _add_command(self):
         self.add_command(verify_meta)
-        self.add_command(hotpatch)
         self.add_command(install)
         self.add_command(build)
         self.add_command(diff_analysis)
