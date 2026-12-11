@@ -46,9 +46,26 @@ branch:
 
 # Trigger build id
 build_id:
+# All build ids triggered by this gate (one single Build per package)
+build_ids:
+# build_id -> EulerMaker project: each package is built in the project of its own
+# group (everything / epol / factory), install and license query per build project
+build_projects:
 
-# ebs website
+# ebs website (kept for legacy links)
 ebs_server: http://172.16.9.179:30108
+
+# EulerMaker Gateway (ordinary gates only)
+eulermaker_gateway: https://eulermaker.openeuler.openatom.cn
+# User-visible link base for PR comments; empty means same as eulermaker_gateway
+eulermaker_public_gateway: ""
+eulermaker_tls_verify: true
+eulermaker_timeout: 30
+# Machine account used by preflight and build writes (inject via Secret, never commit)
+eulermaker_client_id:
+eulermaker_client_secret:
+# Optional pre-issued token; when set, the machine account is not used
+eulermaker_user_token:
 
 # license sbom website
 sbom_server: http://172.16.2.173:15551
@@ -65,9 +82,3 @@ platform: atomgit
 
 # 构建变体标识（可选），如 64k
 variant:
-
-# 变体对应的 EBS 构建宏行（可选），在 build_env_macros 字符串的 macros: 段尾追加
-# 每个条目是一个列表，元素为要追加的宏行
-variant_macros:
-  64k:
-    - '"%_with_64kb 1"'

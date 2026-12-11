@@ -98,11 +98,14 @@ function update_config() {
     echo "============ Start synchronizing jenkins environment variables ============"
     local config_file="${shell_path}/ci_guard/conf/config.yaml"
     # 敏感值通过环境变量进入子进程，不出现在 sed/awk 等命令的 argv 中；
-    # 按行替换目标 key，保留注释、空行、缩进与 variant_macros 等嵌套结构
+    # 按行替换目标 key，保留注释、空行、缩进与嵌套结构
     export MysqlUserPasswd buddy repo_owner repo_server WORKSPACE arch \
         prid repo committer MysqldbHost MysqldbPort commentid tbranch ebs_server platform variant \
-        GITCODE_TOKEN_READ GITCODE_TOKEN_WRITE
+        GITCODE_TOKEN_READ GITCODE_TOKEN_WRITE \
+        eulermaker_gateway eulermaker_public_gateway eulermaker_tls_verify eulermaker_timeout \
+        EULERMAKER_CLIENT_ID EULERMAKER_CLIENT_SECRET EULERMAKER_USER_TOKEN
     python3 - "${config_file}" <<'PY'
+import json
 import os
 import sys
 
@@ -122,10 +125,24 @@ values = {
     "port": os.environ.get("MysqldbPort", ""),
     "user_passwd": os.environ.get("MysqlUserPasswd", ""),
     "commentid": os.environ.get("commentid", ""),
-    "branch": os.environ.get("tbranch", ""),
     "ebs_server": os.environ.get("ebs_server", ""),
+    "branch": os.environ.get("tbranch", ""),
     "platform": os.environ.get("platform", ""),
     "variant": os.environ.get("variant", ""),
+    "eulermaker_gateway": os.environ.get("eulermaker_gateway", ""),
+    "eulermaker_public_gateway": os.environ.get("eulermaker_public_gateway", ""),
+    "eulermaker_tls_verify": os.environ.get("eulermaker_tls_verify", ""),
+    "eulermaker_timeout": os.environ.get("eulermaker_timeout", ""),
+    "eulermaker_client_id": os.environ.get("EULERMAKER_CLIENT_ID", ""),
+    "eulermaker_client_secret": os.environ.get("EULERMAKER_CLIENT_SECRET", ""),
+    "eulermaker_user_token": os.environ.get("EULERMAKER_USER_TOKEN", ""),
+}
+
+# 未注入的 eulermaker 配置保留 config.yaml 中的默认值（仅普通门禁使用）
+values = {
+    key: value
+    for key, value in values.items()
+    if value != "" or not key.startswith("eulermaker_")
 }
 
 lines = []
@@ -135,7 +152,16 @@ with open(path, encoding="utf-8") as config_file:
         if not line.startswith((" ", "\t")) and ":" in line:
             key = line.split(":", 1)[0]
         if key in values:
-            lines.append("{}: {}\n".format(key, values[key]))
+            value = values[key]
+            # 密钥/Token 可能包含 YAML 特殊字符（#、:、@ 等），使用 JSON 字符串安全转义；
+            # tls_verify 存为字符串，避免裸 false 被 Configs 的真值过滤丢弃而失效
+            if key in (
+                "eulermaker_client_secret",
+                "eulermaker_user_token",
+                "eulermaker_tls_verify",
+            ):
+                value = json.dumps(value)
+            lines.append("{}: {}\n".format(key, value))
         else:
             lines.append(line)
 
@@ -157,7 +183,8 @@ function clean_secrets() {
 import sys
 
 path = sys.argv[1]
-secret_keys = {"atomgit_token", "atomgit_write_token", "user_passwd"}
+secret_keys = {"atomgit_token", "atomgit_write_token", "user_passwd",
+               "eulermaker_client_secret", "eulermaker_user_token"}
 lines = []
 with open(path, encoding="utf-8") as config_file:
     for line in config_file:
@@ -172,11 +199,6 @@ with open(path, "w", encoding="utf-8") as config_file:
     config_file.writelines(lines)
 PY
         chmod 600 "${config_file}"
-    fi
-    # EBS 配置含 OAuth 凭据，用后删除
-    if [ -f "$HOME/.config/cli/defaults/config.yaml" ]; then
-        shred -u "$HOME/.config/cli/defaults/config.yaml" 2>/dev/null \
-            || rm -f "$HOME/.config/cli/defaults/config.yaml"
     fi
     # Action 链路落盘的 SSH 私钥：main() 的 EXIT trap 会覆盖 build_entry.sh 的同名 trap，
     # 在此兜底删除（Jenkins 链路不存在该文件）
@@ -416,10 +438,6 @@ function clean_env() {
         echo "rm -rf $WORKSPACE/pull-fetch"
         rm -rf $WORKSPACE/pull-fetch
     fi
-    if [[ -d "$WORKSPACE/lkp" ]]; then
-        echo "rm -rf $WORKSPACE/lkp"
-        rm -rf $WORKSPACE/lkp
-    fi
     cat >${WORKSPACE}/ci-tools.repo <<EOF
 EOF
     echo "========== Env clean up =========="
@@ -460,7 +478,10 @@ function oecp_compare() {
     fi
 
     echo "try download rpms from ci server"
-    scp -r -i ${SaveBuildRPM2Repo} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${repo_server}:$ci_server_dir/*.rpm $old_dir || echo log_info "file ${ci_server_dir} not exist"
+    retry_command "scp -r -i ${SaveBuildRPM2Repo} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@${repo_server}:$ci_server_dir/*.rpm $old_dir"
+    if [[ -z "$(ls -A $old_dir | grep '\.rpm')" ]]; then
+        echo "no rpm found in ${ci_server_dir}"
+    fi
 
     if [[ ! "$(ls -A $old_dir | grep '.rpm')" && "$(ls -A $new_dir | grep '.rpm')" ]]; then
         python3 $SCRIPT_CMD download -p $repo -a $arch
@@ -480,52 +501,16 @@ function oecp_compare() {
     fi
 }
 
-function config_ebs() {
-    # OAuth 账号/密码通过环境变量进入子进程，不出现在 sed 等命令的 argv 中
-    { set +x; } 2>/dev/null
-    echo "Start config ebs env"
-    if [ ! -d ~/.config/cli/defaults ]; then
-        mkdir -p ~/.config/cli/defaults
+function check_eulermaker() {
+    echo "============ Start EulerMaker Gateway preflight ============"
+    python3 $SCRIPT_CMD ebs-health
+    local rc=$?
+    if [ $rc -ne 0 ]; then
+        echo "EulerMaker Gateway preflight failed, abort the gate"
+        return 1
     fi
-    local ebs_config="$HOME/.config/cli/defaults/config.yaml"
-    cp ${shell_path}/ci_guard/conf/ebs_config.yaml "${ebs_config}"
-    export OauthAccount OauthPassword
-    python3 - "${ebs_config}" <<'PY'
-import os
-import sys
-
-path = sys.argv[1]
-replacements = {
-    "__OAUTH_ACCOUNT__": os.environ.get("OauthAccount", ""),
-    "__OAUTH_PASSWORD__": os.environ.get("OauthPassword", ""),
-}
-with open(path, encoding="utf-8") as config_file:
-    content = config_file.read()
-for placeholder, value in replacements.items():
-    content = content.replace(placeholder, value)
-with open(path, "w", encoding="utf-8") as config_file:
-    config_file.write(content)
-PY
-    chmod 600 "${ebs_config}"
-    source /etc/profile
-    source $HOME/.${SHELL##*/}rc
-    echo "The ebs configuration is complete."
-    # 仅回显配置生效的行数校验（不 cat 全文，防 OAuth 凭据进 CI 日志）
-    echo "ebs config entries: $(grep -c '.' ${ebs_config})"
-    if [ "${CI_DEBUG:-false}" == "true" ]; then
-        set -x
-    fi
-}
-
-function update_ccb() {
-    echo "============ Start update ccb ============"
-    ccb_test="/home/jenkins/ccb1"
-    rm -rf ${ccb_test}
-    mkdir -p ${ccb_test}
-    git clone --depth=1 https://atomgit.com/openeuler-customization/lkp-tests.git ${ccb_test}
-    rm -rf /home/jenkins/lkp-tests/sbin
-    cp -a ${ccb_test}/sbin /home/jenkins/lkp-tests/
-    echo "End update ccb"
+    echo "EulerMaker Gateway preflight passed"
+    return 0
 }
 
 # 检测 repo_server 连通性。
@@ -656,8 +641,8 @@ function main_build() {
     remote_dir_make
     clean_env
     update_config
-    config_ebs
-    update_ccb
+    # 普通门禁全部走 EulerMaker Gateway HTTP
+    check_eulermaker || return 1
 
     # 构建入口评论；Action 环境由 print_job 内部跳过。
     print_job
@@ -743,8 +728,8 @@ function main() {
     remote_dir_make
     clean_env
     update_config
-    config_ebs
-    update_ccb
+    # 普通门禁全部走 Gateway HTTP
+    check_eulermaker || return 1
 
     # 构建入口评论；Action 环境由 print_job 内部跳过。
     print_job
@@ -788,11 +773,8 @@ function run_phase() {
         --phase=verify)
             main_verify
             ;;
-        --phase=config-ebs)
-            config_ebs
-            ;;
         *)
-            echo "ERROR: unknown phase '${1}' (expect --phase=build|install|verify|config-ebs)" >&2
+            echo "ERROR: unknown phase '${1}' (expect --phase=build|install|verify)" >&2
             return 2
             ;;
     esac
