@@ -1,0 +1,74 @@
+# 目标分支 -> 包归属分组（everything / epol / factory）-> EulerMaker 工程 + 安装依赖源
+#
+# 1) 包归属分组
+#    判定来源为 openeuler/release-management 仓库的 pckg-mgmt.yaml（AtomGit contents API 读取，
+#    路径相对 release-management 仓库根，ref 默认为 master，可用 package_list_ref 覆盖）。
+#    请求优先携带门禁已注入的 AtomGit 读 token（GITCODE_TOKEN_READ / atomgit_token），
+#    未注入时匿名；匿名走平台 p_repoRobot 账号，高峰期会 429 限流导致门禁 fail-closed。
+#    规则：命中 factory 列表 -> factory；否则命中 epol 列表 -> epol；都没命中 -> everything
+#    （默认分组并输出告警）。列表拉取/解析失败时门禁直接失败（fail-closed）：
+#    一个工程只对应一个 distro/buildArches，分错组会把 PR 构建到错误的 distro 上。
+#
+# 2) 工程
+#    每个分组一个预置工程（由运维创建），需满足：
+#      - spec.packageRepos 覆盖该分组门禁可能构建的仓库；
+#      - spec.buildArches / spec.distro 覆盖该分支的架构与 distro。
+#    分支或分组未配置时门禁在编译前直接失败，不做兜底。
+#    机器账号 MachineAccount.spec.projects 必须包含本文件用到的全部工程名。
+#
+# 3) 安装依赖源（repos）
+#    安装阶段不再读取工程的 BuildInfo.spec.bootstrapRepos，依赖源完全由本文件配置：
+#      everything 只用 everything 源；epol 用 everything + epol；factory 用 everything + epol + factory。
+#    一次门禁涉及多个分组时取并集（去重，顺序 everything -> epol -> factory）。
+#    代码会在 baseurl 后追加 /{arch}（也支持在 URL 中写 {arch} 占位符）。
+#
+# 格式：
+# branches:
+#   <目标分支>:
+#     package_list_ref: master            # 可选，release-management 的 ref
+#     package_lists:                      # 可选，缺省则全部包归 everything
+#       epol: <路径或路径列表>
+#       factory: <路径或路径列表>
+#     groups:
+#       everything:
+#         project: <工程名>
+#         repos: [<安装源 baseurl>, ...]
+#       epol: {...}
+#       factory: {...}
+branches:
+  master:
+    package_lists:
+      epol: master/openEuler-Epol/pckg-mgmt.yaml
+      factory: master/openEuler-Factory/pckg-mgmt.yaml
+    groups:
+      everything:
+        project: gate-openeuler-master-everything
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:everything/openEuler%3Amainline/
+      epol:
+        project: gate-openeuler-master-epol
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:everything/openEuler%3Amainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:epol/openEuler%3Amainline/
+      factory:
+        project: gate-openeuler-master-factory
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:everything/openEuler%3Amainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:epol/openEuler%3Amainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:factory/openEuler%3Amainline/
+
+# 发行分支示例（工程名与源需由运维确认后启用）：
+# branches:
+#   openEuler-24.03-LTS-SP5:
+#     package_lists:
+#       epol: openEuler-24.03-LTS-SP5/epol/pckg-mgmt.yaml
+#     groups:
+#       everything:
+#         project: gate-openeuler-2403-sp5-everything
+#         repos:
+#           - <everything 源>
+#       epol:
+#         project: gate-openeuler-2403-sp5-epol
+#         repos:
+#           - <everything 源>
+#           - <epol 源>
