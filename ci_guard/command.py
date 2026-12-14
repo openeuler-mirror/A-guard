@@ -16,13 +16,15 @@ from logger import logger
 
 
 def _analysis_out(pipe_result, container: list, console):
-    line = pipe_result.readline().decode("utf-8", errors="ignore").strip()
-    if not line:
+    raw_line = pipe_result.readline()
+    if not raw_line:
         return False
+    line = raw_line.decode("utf-8", errors="ignore").strip()
+    if not line:
+        return True
     if console:
         logger.info(line)
-    if line != os.linesep:
-        container.append(line)
+    container.append(line)
     return True
 
 
