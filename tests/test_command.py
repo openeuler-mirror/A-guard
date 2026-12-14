@@ -52,6 +52,12 @@ class TestCommandSync:
         assert returncode == 2
         assert "boom" in error
 
+    def test_failure_reads_diagnostics_after_blank_line(self):
+        script = "import sys; sys.stderr.write('first\\n\\nlast\\n'); sys.exit(2)"
+        returncode, _, error = command([sys.executable, "-c", script], console=False)
+        assert returncode == 2
+        assert error.splitlines() == ["first", "last"]
+
     def test_multi_line_stdout_joined_with_linesep(self):
         returncode, output, _ = command(
             [sys.executable, "-c", "print('a'); print('b')"], console=False
