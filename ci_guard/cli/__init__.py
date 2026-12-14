@@ -11,7 +11,7 @@
 # See the Mulan PSL v2 for more details.
 # ******************************************************************************/
 import sys
-from cli.hotpatch import hotpatch, verify_meta
+from cli.hotpatch import verify_meta
 from cli.install import install
 from cli.build import build
 from cli.analysis import diff_analysis
@@ -40,7 +40,6 @@ __all__ = (
     "diff_analysis",
     "pull_link",
     "download_rpm",
-    "hotpatch",
     "verify_meta",
     "license",
     "ebs_health",
