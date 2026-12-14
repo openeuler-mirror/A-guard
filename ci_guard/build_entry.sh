@@ -14,7 +14,7 @@
 # 对应 Jenkins 时代的 ". ${shell_path}/ci_guard/ci-guard.sh" + 调用 main()
 # 由 workflow (.atomgit/workflows/ci.yml build job) 注入 ACTION_* 环境变量，
 # 本脚本将其映射为 ci-guard.sh main() 所需的 Jenkins 变量，source 后按参数调用 run_phase()
-# （未传 --phase 时走老 main()；--phase=build|install|verify|config-ebs 走对应 phase）。
+# （未传 --phase 时走老 main()；--phase=build|install|verify 走对应 phase）。
 #
 # 环境变量约定（由 workflow 注入）：
 #   ACTION_SHELL_PATH:        A-guard 仓库路径
@@ -32,7 +32,6 @@
 #   ACTION_GITCODE_TOKEN_READ:  AtomGit 读 token（缺失回退 ACTION_SELF_TOKEN）
 #   ACTION_GITCODE_TOKEN_WRITE: AtomGit 写 token（缺失回退 ACTION_SELF_TOKEN）
 #   ACTION_MYSQL_HOST/PORT/USER_PASSWD: MySQL 连接
-#   ACTION_OAUTH_ACCOUNT/PASSWORD:      EBS OAuth 凭据
 #   ACTION_SSH_KEY_CONTENT:   文件服务器 SSH 私钥内容（优先，本脚本落盘+规范化）
 #   ACTION_SSH_KEY:           文件服务器 SSH key 文件路径（回退，content 为空时使用）
 #   ACTION_REPO_SERVER:       文件服务器地址
@@ -41,6 +40,11 @@
 #   ACTION_JENKINS_HOME:      jenkins 用户 home（默认 $HOME）
 #   ACTION_JOB_NAME / ACTION_RUN_ID: 用于 print_job 评论
 #   ACTION_EBS_SERVER:        EBS 服务器（可选，默认 https://eulermaker.openeuler.openatom.cn 公网域名）
+#   ACTION_EULERMAKER_GATEWAY/PUBLIC_GATEWAY/TLS_VERIFY/TIMEOUT: Gateway 配置（可选）；
+#                             工程按目标分支 + 包分组（everything/epol/factory）从
+#                             conf/eulermaker_projects.yaml 映射，安装依赖源同文件配置，无需注入
+#   ACTION_EULERMAKER_CLIENT_ID/CLIENT_SECRET: 机器账号（preflight 与触发构建必需）
+#   ACTION_EULERMAKER_USER_TOKEN: 预签发 Token（可选，配置后不再用机器账号换 Token）
 #   ACTION_REQUIRES_REPO:     依赖仓库（可选）
 # ******************************************************************************
 
@@ -71,9 +75,14 @@ export MysqldbHost=${ACTION_MYSQL_HOST}
 export MysqldbPort=${ACTION_MYSQL_PORT:-3306}
 export MysqlUserPasswd=${ACTION_MYSQL_USER_PASSWD}
 
-# EBS OAuth
-export OauthAccount=${ACTION_OAUTH_ACCOUNT}
-export OauthPassword=${ACTION_OAUTH_PASSWORD}
+# EulerMaker Gateway（普通门禁，HTTP）
+export eulermaker_gateway=${ACTION_EULERMAKER_GATEWAY:-https://eulermaker.openeuler.openatom.cn}
+export eulermaker_public_gateway=${ACTION_EULERMAKER_PUBLIC_GATEWAY:-}
+export eulermaker_tls_verify=${ACTION_EULERMAKER_TLS_VERIFY:-}
+export eulermaker_timeout=${ACTION_EULERMAKER_TIMEOUT:-}
+export EULERMAKER_CLIENT_ID=${ACTION_EULERMAKER_CLIENT_ID:-}
+export EULERMAKER_CLIENT_SECRET=${ACTION_EULERMAKER_CLIENT_SECRET:-}
+export EULERMAKER_USER_TOKEN=${ACTION_EULERMAKER_USER_TOKEN:-}
 
 # 文件服务器
 # 优先使用 ACTION_SSH_KEY_CONTENT（私钥内容，本脚本负责落盘+规范化，与 gate 侧
@@ -154,7 +163,7 @@ source ${shell_path}/ci_guard/ci-guard.sh
 # 还原 AC 传递的 spec_list/support_arch
 _restore_ac_spec_files
 
-# 调用主流程（--phase=build|install|verify|config-ebs；未传 phase 走老 main()）
+# 调用主流程（--phase=build|install|verify；未传 phase 走老 main()）
 phase="${1:-}"
 run_phase "$@"
 BUILD_RC=$?
