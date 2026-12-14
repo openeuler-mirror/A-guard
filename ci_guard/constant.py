@@ -32,31 +32,6 @@ WAIT_FIXED = 30
 # Location for saving the downloaded rpm package
 DOWNLOAD_RPM_DIR = os.path.join(PROJECT_WORK_DIR, "rpms")
 
-OS_VARIANR_MAP = {"openEuler-22.03-LTS-SP1": "openEuler:22.03-LTS-Next",
-                  "openEuler-22.03-LTS-SP2": "openEuler:22.03-LTS-SP2",
-                  "openEuler-22.03-LTS-SP3": "openEuler:22.03-LTS-SP3",
-                  "openEuler-22.03-LTS-SP4": "openEuler:22.03-LTS-SP4",
-                  "openEuler-22.03-LTS-SP4-64KB": "openEuler:22.03-LTS-SP4",
-                  "openEuler-22.03-LTS-Next": "openEuler:22.03-lts-next-dailybuild",
-                  "openEuler-20.03-LTS-SP4": "openEuler:20.03-LTS-SP4",
-                  "openEuler-24.03-LTS": "openEuler:24.03-LTS",
-                  "openEuler-24.03-LTS-Next": "openEuler:24.03-LTS-Next",
-                  "openEuler-24.03-LTS-SP1": "openEuler:24.03-LTS-SP1",
-                  "openEuler-24.09": "openEuler:24.09",
-                  "openEuler-25.03": "openEuler:25.03",
-                  "openEuler-24.03-LTS-SP2": "openEuler:24.03-LTS-SP2",
-                  "openEuler-25.09": "openEuler:25.09",
-                  "openEuler-24.03-LTS-SP3": "openEuler:24.03-LTS-SP3",
-                  "openEuler-24.03-LTS-SP4": "openEuler:24.03-LTS-SP4",
-                  "openEuler-26.09": "openEuler:26.09-DevStation",
-                  "openEuler-26.09-DevStation": "openEuler:26.09-DevStation",
-                  "openEuler-24.03-LTS-SP5": "openEuler:24.03-LTS-SP5",
-                  "openEuler-24.03-LTS-SP6": "openEuler:24.03-LTS-SP6",
-                  "openEuler-24.03-LTS-SP7": "openEuler:24.03-LTS-SP7",
-                  "master": "openEuler:mainline"}
-
-BOOTSTRAP_MAP = config.bootstrap_nodes or {}
-
 # abi change effects number
 max_abi_change_effects_number = 5
 
