@@ -20,17 +20,21 @@ EulerMaker 工程 / 安装依赖源解析（build / install / license 共用）�
         package_lists:            # 包归属判定来源（openeuler/release-management 仓库内路径）
           epol: master/openEuler-Epol/pckg-mgmt.yaml
           factory: master/openEuler-Factory/pckg-mgmt.yaml
+        kernel64k_packages:       # 64k 内核及相关包（显式包名，不走 release-management）
+          - kernel
         groups:                   # 分组 -> 工程 + 安装依赖源
           everything: {project: ..., repos: [...]}
           epol: {project: ..., repos: [...]}
           factory: {project: ..., repos: [...]}
+          kernel64k: {project: ..., repos: [...]}
 
-- 包归属分组：命中 factory 列表 -> factory；否则命中 epol 列表 -> epol；
+- 包归属分组：命中 kernel64k_packages 的包同时属于 kernel64k 和普通分组（两个工程各构建
+  一次）；普通分组判定为命中 factory 列表 -> factory；否则命中 epol 列表 -> epol；
   都没命中 -> everything（默认分组，并输出告警）。
 - 分组决定构建打到哪个工程：一个工程只对应一个 distro/buildArches，分错组会把 PR
   构建到错误的 distro，因此分组列表拉取失败时直接抛 RuntimeError（fail-closed）。
 - 安装依赖源完全由本文件配置，不再读取工程的 ``BuildInfo.spec.bootstrapRepos``；
-  一次门禁涉及多个分组时取并集（去重，顺序 everything -> epol -> factory）。
+  一次门禁涉及多个分组时取并集（去重，顺序 everything -> epol -> factory -> kernel64k）。
 - 分支未配置时抛 RuntimeError，不做任何兜底。
 """
 import base64
@@ -51,9 +55,11 @@ _CONFIG_FILE = _CONF_DIR.joinpath("config.yaml")
 GROUP_EVERYTHING = "everything"
 GROUP_EPOL = "epol"
 GROUP_FACTORY = "factory"
-# 安装源合并顺序：everything -> epol -> factory
-GROUPS = (GROUP_EVERYTHING, GROUP_EPOL, GROUP_FACTORY)
+GROUP_KERNEL64K = "kernel64k"
+# 安装源合并顺序：everything -> epol -> factory -> kernel64k
+GROUPS = (GROUP_EVERYTHING, GROUP_EPOL, GROUP_FACTORY, GROUP_KERNEL64K)
 # 分组命中优先级：factory > epol > everything（everything 为默认分组）
+# kernel64k 不在此列：它由本文件 kernel64k_packages 显式包名判定，优先级最高
 _GROUP_PRIORITY = (GROUP_FACTORY, GROUP_EPOL)
 
 # 包归属列表来源：openeuler/release-management（匿名 AtomGit contents API）
@@ -304,18 +310,18 @@ def _match_package(package_list, package):
     return None
 
 
-def resolve_group(branch=None, package=None):
+def _explicit_package_list(packages):
     """
-    解析包所属分组（everything / epol / factory）。
+    本文件内显式维护的包名列表 -> (包名集合, 归一化包名集合)。
+    """
+    names = {str(item).strip() for item in _as_paths(packages) if str(item).strip()}
+    return names, {_normalize_name(name) for name in names}
 
-    :param branch: PR 目标分支，缺省取 config.branch
-    :param package: 包名（src-openeuler 仓库名）
-    :return: 分组名
+
+def _resolve_listed_group(branch, branch_config, package):
     """
-    branch, branch_config = _branch_config(branch)
-    package = str(package or "").strip()
-    if not package:
-        raise RuntimeError("package name is required to resolve the EulerMaker group")
+    按 release-management 包列表解析分组（factory > epol，未命中归 everything）。
+    """
     package_lists = branch_config.get("package_lists") or {}
     ref = str(branch_config.get("package_list_ref") or _DEFAULT_PACKAGE_LIST_REF)
     for group in _GROUP_PRIORITY:
@@ -339,22 +345,76 @@ def resolve_group(branch=None, package=None):
     return GROUP_EVERYTHING
 
 
-def resolve_project(branch=None, package=None):
+def resolve_groups(branch=None, package=None):
     """
-    解析包本次门禁使用的 EulerMaker 工程名（按分支 + 包所属分组）。
+    解析包本次门禁需要构建的分组列表。
+
+    命中 kernel64k_packages 的包需要同时构建 64k 工程和普通分组工程，
+    因此返回 [kernel64k, <普通分组>]；其余包只返回普通分组。
 
     :param branch: PR 目标分支，缺省取 config.branch
     :param package: 包名（src-openeuler 仓库名）
-    :return: 工程名
+    :return: 分组名列表
     """
     branch, branch_config = _branch_config(branch)
-    group = resolve_group(branch, package)
-    entry = _group_entry(branch, _groups(branch, branch_config), group)
-    logger.info(
-        f"EulerMaker project for branch '{branch}' package '{package}': "
-        f"{entry['project']} (group {group})"
+    package = str(package or "").strip()
+    if not package:
+        raise RuntimeError("package name is required to resolve the EulerMaker group")
+    groups = []
+    matched = _match_package(
+        _explicit_package_list(branch_config.get("kernel64k_packages")), package
     )
-    return entry["project"]
+    if matched:
+        logger.info(
+            f"Package '{package}' also belongs to group '{GROUP_KERNEL64K}' "
+            f"(matched kernel64k_packages, {matched})"
+        )
+        groups.append(GROUP_KERNEL64K)
+    listed = _resolve_listed_group(branch, branch_config, package)
+    if listed not in groups:
+        groups.append(listed)
+    return groups
+
+
+def resolve_group(branch=None, package=None):
+    """
+    解析包的主分组（命中 kernel64k_packages 时为 kernel64k）。
+
+    需要全部构建分组时用 resolve_groups。
+
+    :param branch: PR 目标分支，缺省取 config.branch
+    :param package: 包名（src-openeuler 仓库名）
+    :return: 分组名
+    """
+    return resolve_groups(branch, package)[0]
+
+
+def resolve_projects(branch=None, package=None):
+    """
+    解析包本次门禁需要构建的工程名列表（按分组顺序，去重）。
+
+    :param branch: PR 目标分支，缺省取 config.branch
+    :param package: 包名（src-openeuler 仓库名）
+    :return: 工程名列表
+    """
+    branch, branch_config = _branch_config(branch)
+    groups = _groups(branch, branch_config)
+    projects = []
+    for group in resolve_groups(branch, package):
+        entry = _group_entry(branch, groups, group)
+        if entry["project"] not in projects:
+            projects.append(entry["project"])
+    logger.info(
+        f"EulerMaker projects for branch '{branch}' package '{package}': {projects}"
+    )
+    return projects
+
+
+def resolve_project(branch=None, package=None):
+    """
+    解析包本次门禁的主工程名（按分支 + 包所属分组）。
+    """
+    return resolve_projects(branch, package)[0]
 
 
 def resolve_install_repos(branch=None, package=None):
@@ -453,10 +513,13 @@ __all__ = (
     "GROUP_EVERYTHING",
     "GROUP_EPOL",
     "GROUP_FACTORY",
+    "GROUP_KERNEL64K",
     "GROUPS",
     "load_branch_configs",
     "resolve_group",
+    "resolve_groups",
     "resolve_project",
+    "resolve_projects",
     "resolve_install_repos",
     "resolve_install_repos_for_projects",
     "load_build_ids",

@@ -74,6 +74,29 @@ def to_legacy_package_status(status):
     return 108
 
 
+def unknown_statuses(build, build_info):
+    """
+    汇总本次响应中不在映射范围内的状态，供轮询做连续异常判定。
+
+    未知 phase 会被映射成 200（building）、未知 specResult status 会被映射成 108，
+    两者都不在轮询终态集合内，会让轮询一直等到超时，因此需要单独识别出来。
+    口径与转换函数的告警保持一致：phase 为空时按 building 处理不计入，
+    specResult status 为空或未知都计入。
+
+    :return: 状态描述列表，空列表表示本次响应全部在已知范围内
+    """
+    unknown = []
+    phase = ((build or {}).get("status") or {}).get("phase")
+    if phase and phase not in _BUILD_PHASE_TO_LEGACY:
+        unknown.append(f"build phase '{phase}'")
+    spec_results = ((build_info or {}).get("status") or {}).get("specResults") or {}
+    for key, result in spec_results.items():
+        spec_status = (result or {}).get("status")
+        if spec_status not in _SPEC_STATUS_TO_LEGACY:
+            unknown.append(f"specResult '{key}' status '{spec_status}'")
+    return unknown
+
+
 def rfc3339_to_legacy_time(value):
     """
     RFC3339（含 Z / 时区 / 纳秒） -> %Y-%m-%dT%H:%M:%S+0800
@@ -263,6 +286,7 @@ def job_artifact_content_url(gateway, project, job, artifact_id):
 __all__ = (
     "to_legacy_project_status",
     "to_legacy_package_status",
+    "unknown_statuses",
     "rfc3339_to_legacy_time",
     "parse_job_payload",
     "legacy_build",
