@@ -1,13 +1,18 @@
-# 目标分支 -> 包归属分组（everything / epol / factory）-> EulerMaker 工程 + 安装依赖源
+# 目标分支 -> 包归属分组（everything / epol / factory / kernel64k）-> EulerMaker 工程 + 安装依赖源
 #
 # 1) 包归属分组
 #    判定来源为 openeuler/release-management 仓库的 pckg-mgmt.yaml（AtomGit contents API 读取，
 #    路径相对 release-management 仓库根，ref 默认为 master，可用 package_list_ref 覆盖）。
 #    请求优先携带门禁已注入的 AtomGit 读 token（GITCODE_TOKEN_READ / atomgit_token），
 #    未注入时匿名；匿名走平台 p_repoRobot 账号，高峰期会 429 限流导致门禁 fail-closed。
-#    规则：命中 factory 列表 -> factory；否则命中 epol 列表 -> epol；都没命中 -> everything
-#    （默认分组并输出告警）。列表拉取/解析失败时门禁直接失败（fail-closed）：
+#    规则：普通分组按 factory 列表 -> epol 列表 -> everything（默认分组并输出告警）判定。
+#    列表拉取/解析失败时门禁直接失败（fail-closed）：
 #    一个工程只对应一个 distro/buildArches，分错组会把 PR 构建到错误的 distro 上。
+#    kernel64k_packages 是本文件内显式维护的包名列表（64k 内核及相关包），优先级最高；
+#    命中后该包同时属于 kernel64k 和普通分组，两个工程各触发一次构建，
+#    门禁结果要求两个构建都成功（任一失败即失败）。
+#    kernel64k 目前只在 openEuler-24.03-LTS-Next / openEuler-24.03-LTS-SP4 /
+#    openEuler-24.03-LTS-SP5 三个分支配置，其他分支不配置。
 #
 # 2) 工程
 #    每个分组一个预置工程（由运维创建），需满足：
@@ -15,12 +20,21 @@
 #      - spec.buildArches / spec.distro 覆盖该分支的架构与 distro。
 #    分支或分组未配置时门禁在编译前直接失败，不做兜底。
 #    机器账号 MachineAccount.spec.projects 必须包含本文件用到的全部工程名。
+#    工程命名规则：gate-openeuler-<分支简写>-<分组>，分支简写为分支名去掉 openEuler- 前缀、
+#    转小写并把点号换成短横线（openEuler-22.03-LTS-SP4 -> 22-03-sp4，
+#    openEuler-24.03-LTS-SP1 -> 24-03-sp1，openEuler-24.03-LTS-Next -> 24-03-next，
+#    openEuler-26.09 -> 26-09，master -> master）。
 #
 # 3) 安装依赖源（repos）
 #    安装阶段不再读取工程的 BuildInfo.spec.bootstrapRepos，依赖源完全由本文件配置：
-#      everything 只用 everything 源；epol 用 everything + epol；factory 用 everything + epol + factory。
-#    一次门禁涉及多个分组时取并集（去重，顺序 everything -> epol -> factory）。
+#      everything 只用 everything 源；epol 用 everything + epol；factory 用 everything + epol + factory；
+#      kernel64k 用对应分支的 everything 源。
+#    一次门禁涉及多个分组时取并集（去重，顺序 everything -> epol -> factory -> kernel64k）。
 #    代码会在 baseurl 后追加 /{arch}（也支持在 URL 中写 {arch} 占位符）。
+#    仓名与子仓层级中的冒号直接书写（如 openEuler-master:everything/openEuler:mainline/），
+#    不要写成 %3A 转义形式。
+#    TODO(待运维确认)：除 master 的 everything / epol / factory 外，其余 repos 均为
+#    TODO- 开头的占位源，确认后替换为真实 EulerMaker 仓库地址。
 #
 # 格式：
 # branches:
@@ -29,12 +43,14 @@
 #     package_lists:                      # 可选，缺省则全部包归 everything
 #       epol: <路径或路径列表>
 #       factory: <路径或路径列表>
+#     kernel64k_packages: [<包名>, ...]   # 可选，64k 内核及相关包
 #     groups:
 #       everything:
 #         project: <工程名>
 #         repos: [<安装源 baseurl>, ...]
 #       epol: {...}
 #       factory: {...}
+#       kernel64k: {...}
 branches:
   master:
     package_lists:
@@ -44,31 +60,128 @@ branches:
       everything:
         project: gate-openeuler-master-everything
         repos:
-          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:everything/openEuler%3Amainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:everything/openEuler:mainline/
       epol:
         project: gate-openeuler-master-epol
         repos:
-          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:everything/openEuler%3Amainline/
-          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:epol/openEuler%3Amainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:everything/openEuler:mainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:epol/openEuler:mainline/
       factory:
         project: gate-openeuler-master-factory
         repos:
-          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:everything/openEuler%3Amainline/
-          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:epol/openEuler%3Amainline/
-          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:factory/openEuler%3Amainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:everything/openEuler:mainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:epol/openEuler:mainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/openEuler-master:factory/openEuler:mainline/
 
-# 发行分支示例（工程名与源需由运维确认后启用）：
-# branches:
-#   openEuler-24.03-LTS-SP5:
-#     package_lists:
-#       epol: openEuler-24.03-LTS-SP5/epol/pckg-mgmt.yaml
-#     groups:
-#       everything:
-#         project: gate-openeuler-2403-sp5-everything
-#         repos:
-#           - <everything 源>
-#       epol:
-#         project: gate-openeuler-2403-sp5-epol
-#         repos:
-#           - <everything 源>
-#           - <epol 源>
+  openEuler-22.03-LTS-SP4:
+    package_lists:
+      epol: openEuler-22.03-LTS-SP4/epol/pckg-mgmt.yaml
+    groups:
+      everything:
+        project: gate-openeuler-22-03-sp4-everything
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-22.03-LTS-SP4:everything/openEuler:mainline/
+      epol:
+        project: gate-openeuler-22-03-sp4-epol
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-22.03-LTS-SP4:everything/openEuler:mainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-22.03-LTS-SP4:epol/openEuler:mainline/
+
+  openEuler-24.03-LTS-SP1:
+    package_lists:
+      epol: openEuler-24.03-LTS-SP1/epol/pckg-mgmt.yaml
+    groups:
+      everything:
+        project: gate-openeuler-24-03-sp1-everything
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP1:everything/openEuler:mainline/
+      epol:
+        project: gate-openeuler-24-03-sp1-epol
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP1:everything/openEuler:mainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP1:epol/openEuler:mainline/
+
+  openEuler-24.03-LTS-SP3:
+    package_lists:
+      epol: openEuler-24.03-LTS-SP3/epol/pckg-mgmt.yaml
+    groups:
+      everything:
+        project: gate-openeuler-24-03-sp3-everything
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP3:everything/openEuler:mainline/
+      epol:
+        project: gate-openeuler-24-03-sp3-epol
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP3:everything/openEuler:mainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP3:epol/openEuler:mainline/
+
+  openEuler-24.03-LTS-SP4:
+    package_lists:
+      epol: openEuler-24.03-LTS-SP4/epol/pckg-mgmt.yaml
+    kernel64k_packages: [kernel, ubfm, umdk]
+    groups:
+      everything:
+        project: gate-openeuler-24-03-sp4-everything
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP4:everything/openEuler:mainline/
+      epol:
+        project: gate-openeuler-24-03-sp4-epol
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP4:everything/openEuler:mainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP4:epol/openEuler:mainline/
+      kernel64k:
+        project: gate-openeuler-24-03-sp4-kernel64k
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP4:everything/openEuler:mainline/
+
+  openEuler-24.03-LTS-SP5:
+    package_lists:
+      epol: openEuler-24.03-LTS-SP5/epol/pckg-mgmt.yaml
+    kernel64k_packages: [kernel, ubfm, umdk]
+    groups:
+      everything:
+        project: gate-openeuler-24-03-sp5-everything
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP5:everything/openEuler:mainline/
+      epol:
+        project: gate-openeuler-24-03-sp5-epol
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP5:everything/openEuler:mainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP5:epol/openEuler:mainline/
+      kernel64k:
+        project: gate-openeuler-24-03-sp5-kernel64k
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-SP5:everything/openEuler:mainline/
+
+  openEuler-24.03-LTS-Next:
+    package_lists:
+      epol: openEuler-24.03-LTS-Next/epol/pckg-mgmt.yaml
+    kernel64k_packages: [kernel, ubfm, umdk]
+    groups:
+      everything:
+        project: gate-openeuler-24-03-next-everything
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-Next:everything/openEuler:mainline/
+      epol:
+        project: gate-openeuler-24-03-next-epol
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-Next:everything/openEuler:mainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-Next:epol/openEuler:mainline/
+      kernel64k:
+        project: gate-openeuler-24-03-next-kernel64k
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-24.03-LTS-Next:everything/openEuler:mainline/
+
+  openEuler-26.09:
+    package_lists:
+      epol: openEuler-26.09/epol/pckg-mgmt.yaml
+    groups:
+      everything:
+        project: gate-openeuler-26-09-everything
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-26.09:everything/openEuler:mainline/
+      epol:
+        project: gate-openeuler-26-09-epol
+        repos:
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-26.09:everything/openEuler:mainline/
+          - https://eulermaker.openeuler.openatom.cn/api/ems4/repositories/TODO-openEuler-26.09:epol/openEuler:mainline/

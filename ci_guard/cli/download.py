@@ -93,6 +93,16 @@ def _list_rpms(release_url):
     return _with_retry(fetch, f"List archive rpms from {release_url}")
 
 
+def _clear_old_rpms(dest_dir):
+    """
+    清除整个旧包目录。
+
+    上层 ci-guard.sh 依据 old_rpms 内是否存在 rpm 决定是否执行 oecp，
+    只清理本次下载的文件会让之前残留的旧包继续参与对比，导致结果失真。
+    """
+    shutil.rmtree(dest_dir, ignore_errors=True)
+
+
 def _download(url, dest):
     def fetch():
         try:
@@ -123,6 +133,7 @@ def ebs_binary_rpm_download(package, arch):
             "files_server or branch is not configured; cannot locate the "
             f"archive rpms of {package}"
         )
+        _clear_old_rpms(dest_dir)
         return
 
     logger.info(f"Download archive rpms for {package} from {release_url}")
@@ -130,10 +141,10 @@ def ebs_binary_rpm_download(package, arch):
         filenames = _list_rpms(release_url)
     except _RETRYABLE_ERRORS as error:
         logger.error(f"Failed to list archive rpms from {release_url}: {error}")
+        _clear_old_rpms(dest_dir)
         return
 
     count = 0
-    downloaded = []
     for filename in filenames:
         dest = os.path.join(dest_dir, filename)
         if os.path.exists(dest):
@@ -143,18 +154,13 @@ def ebs_binary_rpm_download(package, arch):
             _download(f"{release_url}{filename}", dest)
         except _RETRYABLE_ERRORS as error:
             logger.error(f"Failed to download {filename}: {error}")
-            # 缺任意一个旧包都会让 oecp 结果失真：清理已下载文件，
-            # 让 old_rpms 目录为空，上层据此跳过本次对比
-            for path in downloaded:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+            # 缺任意一个旧包都会让 oecp 结果失真：清除整个 old_rpms 目录，
+            # 让上层据此跳过本次对比
+            _clear_old_rpms(dest_dir)
             logger.error(
                 f"Archive rpms of {package} are incomplete, abort oecp comparison"
             )
             return
-        downloaded.append(dest)
         count += 1
 
     if count:

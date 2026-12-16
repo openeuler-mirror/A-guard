@@ -32,7 +32,7 @@ from core import (
     extract_repo_pull,
 )
 from core.ebs_naming import branch_ref, pull_ref
-from core.ebs_project import resolve_project
+from core.ebs_project import resolve_project, resolve_projects
 from core.pull_link import Pull
 
 
@@ -322,22 +322,23 @@ class EbsBuildVerify(BuildMeta):
             if not package:
                 continue
             ref = item.get("ref") or branch_ref(self.target_branch)
-            # 每个包按自己所属分组（everything / epol / factory）选择工程
-            project = resolve_project(self.target_branch, package)
-            build_name, payload = self._build_payload(package, ref, project)
-            try:
-                self.ebs.create_build(project, payload)
-            except EulerMakerApiError as error:
-                raise RuntimeError(
-                    f"Failed to trigger build for {package} in project "
-                    f"{project}: {error}"
+            # 每个包按自己所属分组（everything / epol / factory）选择工程；
+            # 64k 包需要同时在 64k 工程和普通工程各触发一次构建
+            for project in resolve_projects(self.target_branch, package):
+                build_name, payload = self._build_payload(package, ref, project)
+                try:
+                    self.ebs.create_build(project, payload)
+                except EulerMakerApiError as error:
+                    raise RuntimeError(
+                        f"Failed to trigger build for {package} in project "
+                        f"{project}: {error}"
+                    )
+                self._record_build_project(build_name, project)
+                logger.info(
+                    f"Triggered EulerMaker build {build_name} for {package} ({ref}) "
+                    f"in project {project}"
                 )
-            self._record_build_project(build_name, project)
-            logger.info(
-                f"Triggered EulerMaker build {build_name} for {package} ({ref}) "
-                f"in project {project}"
-            )
-            build_ids.append(build_name)
+                build_ids.append(build_name)
         if not build_ids:
             raise RuntimeError("No build was triggered: empty build spec list")
         return build_ids
@@ -463,13 +464,25 @@ class EbsBuildVerify(BuildMeta):
             for build_detail_result in ebs_adapter.legacy_jobs(jobs):
                 source = build_detail_result["_source"]
                 spec_name = source.get("spec_name")
-                if spec_name and spec_name not in jobs_by_spec:
-                    jobs_by_spec[spec_name] = (source, project)
+                if spec_name:
+                    # 同一包可能在多个工程各有一个 Job，全部保留
+                    jobs_by_spec.setdefault(spec_name, []).append((source, project))
+
+        def _pick_job(candidates, result):
+            """
+            同一包有多个 Job 时，失败结果优先取失败 Job 的日志链接。
+            """
+            if result == "failed":
+                for source, project in candidates:
+                    status = str(source.get("result") or "").strip().lower()
+                    if status and status not in ("succeeded", "success"):
+                        return source, project
+            return candidates[0]
 
         final_build_detail_results = list()
         for _build_detail in build_detail:
             matched = jobs_by_spec.get(_build_detail["package"])
-            if matched is None:
+            if not matched:
                 # 匹配不到 Job 时不能丢弃该包：除 excluded 外一律按失败处理，
                 # 避免构建失败被静默剔除后整体误判成功
                 if _build_detail.get("result") != "excluded":
@@ -480,7 +493,7 @@ class EbsBuildVerify(BuildMeta):
                     _build_detail["result"] = "failed"
                 final_build_detail_results.append(_build_detail)
                 continue
-            source, project = matched
+            source, project = _pick_job(matched, _build_detail.get("result"))
             _build_detail["log_url"] = ebs_adapter.job_log_url(
                 self.ebs.public_gateway, project, source.get("id")
             )
@@ -554,22 +567,34 @@ class EbsBuildVerify(BuildMeta):
         log_query_interval = 60
         # Build 终态后 BuildInfo 可能尚未就绪，允许短暂重试，避免误判失败
         missing_build_info_rounds = 0
+        # 状态连续不在已知范围内（未知 phase / specResult status）的轮询次数
+        unknown_status_rounds = 0
+        unknown_status_failure = False
 
         def _fetch_states():
             states = []
+            unknown = []
             for build_id in build_ids:
                 project = self._project_of(build_id)
                 build_state = self.ebs.get_build(project, build_id)
                 build_info = self.ebs.get_build_info_or_none(project, build_id)
                 states.append(ebs_adapter.legacy_build(build_state, build_info))
-            return states
+                unknown.extend(ebs_adapter.unknown_statuses(build_state, build_info))
+            return states, unknown
 
         def _merged_packages(states):
+            """
+            package -> 该包在所有 Build 中的状态列表。
+            同一个包可能在多个工程各有一个 Build（64k 包），全部终态才算完成。
+            """
             merged = {}
             for state in states:
-                merged.update(
-                    state.get("_source", {}).get("build_packages", {})
-                )
+                for package, detail in (
+                    state.get("_source", {}).get("build_packages", {}) or {}
+                ).items():
+                    merged.setdefault(package, []).append(
+                        detail.get("build", {}).get("status", 101)
+                    )
             return merged
 
         def _try_get_log_urls():
@@ -612,7 +637,7 @@ class EbsBuildVerify(BuildMeta):
             time.sleep(10)
             package_statuses = list()
             try:
-                build_states = _fetch_states()
+                build_states, unknown_statuses = _fetch_states()
                 poll_failures = 0
             except EulerMakerApiError as error:
                 poll_failures += 1
@@ -627,6 +652,23 @@ class EbsBuildVerify(BuildMeta):
                     timed_out = True
                     break
                 continue
+
+            # 未知状态会被映射成非终态码，轮询永远等不到结束；连续 3 次则直接判失败
+            if unknown_statuses:
+                unknown_status_rounds += 1
+                logger.warning(
+                    "Build status is out of the known range "
+                    f"({unknown_status_rounds}/3): {unknown_statuses}"
+                )
+                if unknown_status_rounds >= 3:
+                    logger.error(
+                        "Build status stayed out of the known range for 3 "
+                        "consecutive queries, stopping polling and marking as failed"
+                    )
+                    unknown_status_failure = True
+                    break
+            else:
+                unknown_status_rounds = 0
             logger.debug("the build states are {}".format(build_states))
 
             current_time = time.time()
@@ -665,8 +707,11 @@ class EbsBuildVerify(BuildMeta):
 
             if target_packages:
                 target_done = all(
-                    merged_packages.get(pkg, {}).get("build", {}).get("status")
-                    in package_build_status_stop
+                    bool(merged_packages.get(pkg))
+                    and all(
+                        status in package_build_status_stop
+                        for status in merged_packages[pkg]
+                    )
                     for pkg in target_packages
                 )
                 if target_done and all_builds_done:
@@ -691,10 +736,10 @@ class EbsBuildVerify(BuildMeta):
                     package_statuses = [101]
                     continue
 
-            for _detail in merged_packages.values():
-                status = _detail.get("build", {}).get("status", 101)
-                if status not in package_build_status_stop:
-                    package_statuses.append(status)
+            for statuses in merged_packages.values():
+                for status in statuses:
+                    if status not in package_build_status_stop:
+                        package_statuses.append(status)
             project_statuses = [
                 state["_source"].get("status")
                 for state in build_states
@@ -702,18 +747,23 @@ class EbsBuildVerify(BuildMeta):
             ]
 
         merged_packages = _merged_packages(build_states)
-        for build_package, _detail in merged_packages.items():
-            status = _detail.get("build", {}).get("status")
-            if status in [103, 109]:
+        for build_package, statuses in merged_packages.items():
+            if any(status in [104, 105, 107, 108, 110, 112] for status in statuses):
+                # 同一包有多个 Build 时，任一失败即失败
+                resulte = "failed"
+            elif all(status in [103, 109] for status in statuses):
                 resulte = "success"
-            elif status in [104, 105, 107, 108, 110, 112]:
-                resulte = "failed"
-            elif status == 106:
+            elif all(status == 106 for status in statuses):
                 resulte = "excluded"
-            elif timed_out:
-                resulte = "failed"
+            elif any(
+                status not in package_build_status_stop for status in statuses
+            ):
+                resulte = (
+                    "failed" if (timed_out or unknown_status_failure) else "unknown"
+                )
             else:
-                resulte = "unknown"
+                # 终态混合（如一个 excluded 一个 success）：未全部成功，按失败处理
+                resulte = "failed"
             build_detail.append(
                 {"package": build_package, "arch": self.arch, "result": resulte}
             )
