@@ -1,4 +1,6 @@
 import pytest
+from api import eulermaker as eulermaker_module
+from api.eulermaker import EulerMakerApiError
 from conf import config
 from core import ebs_project
 
@@ -76,8 +78,8 @@ class TestRepoBaseurl:
 
     def test_artifact_url_is_resolved(self):
         verifier = make_verifier()
-        assert verifier._repo_baseurl("artifact://inst/repositories/foo/") == (
-            "https://gw/art-inst/repositories/foo/x86_64"
+        assert verifier._repo_baseurl("artifact://art-01/repositories/foo/") == (
+            "https://gw/art-01/repositories/foo/x86_64"
         )
 
     def test_repo_content_sections(self):
@@ -148,3 +150,106 @@ class TestUpdateRepo:
     def test_no_build_ids_fails(self, monkeypatch, tmp_path):
         self._prepare(monkeypatch, tmp_path, {})
         assert make_verifier().update_repo([]) is False
+
+
+class TestInstallMetadataRetry:
+    @pytest.fixture(autouse=True)
+    def _patch_env(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(eulermaker_module.time, "sleep", lambda seconds: None)
+        monkeypatch.setattr(
+            install_module.constant,
+            "DOWNLOAD_RPM_DIR",
+            str(tmp_path / "rpms"),
+        )
+        monkeypatch.setattr(
+            install_module.constant,
+            "PROJECT_WORK_DIR",
+            str(tmp_path / "work"),
+        )
+
+    def test_download_metadata_transient_errors_are_retried(self, tmp_path):
+        class FlakyEbs(_FakeEbs):
+            def __init__(self):
+                self.jobs_attempts = 0
+                self.artifacts_attempts = 0
+
+            def list_build_jobs(self, project, build_id):
+                self.jobs_attempts += 1
+                if self.jobs_attempts < 3:
+                    raise EulerMakerApiError("boom", status_code=503)
+                return [
+                    {
+                        "metadata": {
+                            "name": "job-1",
+                            "labels": {"ebs.io/package-name": "kernel"},
+                        }
+                    }
+                ]
+
+            def list_job_artifacts(self, project, job_name):
+                self.artifacts_attempts += 1
+                if self.artifacts_attempts < 3:
+                    raise EulerMakerApiError("boom", status_code=503)
+                return [
+                    {"fileName": "kernel-1.0-1.x86_64.rpm", "id": "a1"}
+                ]
+
+            def download_artifact(self, project, job_name, artifact_id, dest):
+                with open(dest, "w", encoding="utf-8") as file:
+                    file.write("rpm")
+
+        verifier = make_verifier()
+        ebs = FlakyEbs()
+        verifier._ebs = ebs
+        verifier._build_ids = ["b1"]
+        verifier._build_projects = {"b1": "proj-everything"}
+
+        count, failures = verifier._download_from_job_artifacts(specs=["kernel"])
+
+        assert (count, failures) == (1, 0)
+        assert ebs.jobs_attempts == 3
+        assert ebs.artifacts_attempts == 3
+        assert (tmp_path / "rpms" / "kernel-1.0-1.x86_64.rpm").exists()
+
+    def test_list_jobs_exhausted_marks_failure(self):
+        class FailingEbs(_FakeEbs):
+            def __init__(self):
+                self.attempts = 0
+
+            def list_build_jobs(self, project, build_id):
+                self.attempts += 1
+                raise EulerMakerApiError("boom", status_code=503)
+
+        verifier = make_verifier()
+        ebs = FailingEbs()
+        verifier._ebs = ebs
+        verifier._build_ids = ["b1"]
+        verifier._build_projects = {"b1": "proj-everything"}
+
+        assert verifier._download_from_job_artifacts() == (0, 1)
+        assert ebs.attempts == eulermaker_module._METADATA_RETRY_ATTEMPTS
+
+    def test_build_info_transient_error_is_retried(self):
+        class FlakyEbs(_FakeEbs):
+            def __init__(self):
+                self.attempts = 0
+
+            def get_build_info_or_none(self, project, build_id):
+                self.attempts += 1
+                if self.attempts < 3:
+                    raise EulerMakerApiError("boom", status_code=503)
+                return {
+                    "status": {
+                        "specResults": {
+                            "kernel/kernel.spec": {"status": "ArchUnsupported"}
+                        }
+                    }
+                }
+
+        verifier = make_verifier()
+        ebs = FlakyEbs()
+        verifier._ebs = ebs
+        verifier._build_projects = {"b1": "proj-everything"}
+
+        assert verifier._build_excluded("b1") is True
+        assert ebs.attempts == 3

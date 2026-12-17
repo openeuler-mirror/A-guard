@@ -21,7 +21,7 @@ from pathlib import Path
 import yaml
 from api import Api
 from api.atomgit import Atomgit
-from api.eulermaker import EulermakerApi, EulerMakerApiError
+from api.eulermaker import EulermakerApi, EulerMakerApiError, call_with_retry
 from conf import config
 from logger import logger
 from retrying import RetryError
@@ -453,14 +453,12 @@ class EbsBuildVerify(BuildMeta):
         jobs_by_spec = {}
         for build_id in build_ids:
             project = self._project_of(build_id)
-            try:
-                jobs = self.ebs.list_build_jobs(project, build_id)
-            except EulerMakerApiError as error:
-                logger.warning(
-                    f"Failed to list jobs for build {build_id} in project "
-                    f"{project}: {error}"
-                )
-                continue
+            jobs = call_with_retry(
+                lambda project=project, build_id=build_id: self.ebs.list_build_jobs(
+                    project, build_id
+                ),
+                f"list jobs for build {build_id} in project {project}",
+            )
             for build_detail_result in ebs_adapter.legacy_jobs(jobs):
                 source = build_detail_result["_source"]
                 spec_name = source.get("spec_name")
@@ -494,9 +492,23 @@ class EbsBuildVerify(BuildMeta):
                 final_build_detail_results.append(_build_detail)
                 continue
             source, project = _pick_job(matched, _build_detail.get("result"))
-            _build_detail["log_url"] = ebs_adapter.job_log_url(
-                self.ebs.public_gateway, project, source.get("id")
-            )
+            try:
+                artifact_instance = call_with_retry(
+                    lambda project=project: self.ebs.get_artifact_instance(project),
+                    f"get artifact instance for project {project}",
+                )
+            except (EulerMakerApiError, RuntimeError) as error:
+                logger.warning(
+                    f"Failed to resolve log url for package "
+                    f"{_build_detail['package']} in project {project}: {error}"
+                )
+            else:
+                _build_detail["log_url"] = ebs_adapter.job_log_url(
+                    self.ebs.public_gateway,
+                    project,
+                    source.get("id"),
+                    artifact_instance,
+                )
             _build_detail["build_time"] = self._package_build_time(
                 source.get("close_time"), source.get("boot_time")
             )
@@ -604,6 +616,7 @@ class EbsBuildVerify(BuildMeta):
                 for build_id in build_ids:
                     project = self._project_of(build_id)
                     jobs = self.ebs.list_build_jobs(project, build_id)
+                    artifact_instance = self.ebs.get_artifact_instance(project)
                     for job in ebs_adapter.legacy_jobs(jobs):
                         source = job.get("_source", {})
                         spec_name = source.get("spec_name")
@@ -617,7 +630,10 @@ class EbsBuildVerify(BuildMeta):
                         if target_packages and spec_name not in target_packages:
                             continue
                         public_log_url = ebs_adapter.job_log_url(
-                            self.ebs.public_gateway, project, job_id
+                            self.ebs.public_gateway,
+                            project,
+                            job_id,
+                            artifact_instance,
                         )
                         logger.info(
                             f"The package '{spec_name}' build log==>'{public_log_url}'"

@@ -112,13 +112,8 @@ class TestLegacyJobs:
 class TestArtifactUrl:
     def test_named_instance(self):
         assert ebs_adapter.resolve_artifact_url(
-            "artifact://ems1/repositories/p/x86_64/", "http://gw"
-        ) == "http://gw/art-ems1/repositories/p/x86_64/"
-
-    def test_default_instance(self):
-        assert ebs_adapter.resolve_artifact_url(
-            "artifact://default/repositories/p/x86_64/", "http://gw"
-        ) == "http://gw/repositories/p/x86_64/"
+            "artifact://art-01/repositories/p/x86_64/", "http://gw"
+        ) == "http://gw/art-01/repositories/p/x86_64/"
 
     def test_empty_instance(self):
         assert ebs_adapter.resolve_artifact_url(
@@ -141,4 +136,33 @@ class TestArtifactUrl:
         ) == (
             "https://gw.example/artifacts/v1/projects/proj"
             "/jobs/expat-abc/artifacts"
+        )
+
+    def test_job_log_url_with_artifact_instance(self):
+        assert ebs_adapter.job_log_url(
+            "http://gw", "proj", "job-a", "art-02"
+        ) == "http://gw/art-02/artifacts/v1/projects/proj/jobs/job-a/logs/content"
+
+    def test_job_artifacts_url_with_artifact_instance(self):
+        assert ebs_adapter.job_artifacts_url(
+            "http://gw", "proj", "job-a", "art-02"
+        ) == "http://gw/art-02/artifacts/v1/projects/proj/jobs/job-a/artifacts"
+
+    def test_job_artifact_content_url_with_artifact_instance(self):
+        assert ebs_adapter.job_artifact_content_url(
+            "http://gw", "proj", "job-a", "art_1", "art-02"
+        ) == (
+            "http://gw/art-02/artifacts/v1/projects/proj/jobs/job-a"
+            "/artifacts/art_1/content"
+        )
+
+    def test_artifact_instance_from_object(self):
+        obj = {"metadata": {"annotations": {"ebs.io/artifacts": "art-02"}}}
+        assert ebs_adapter.artifact_instance_from_object(obj) == "art-02"
+        assert ebs_adapter.artifact_instance_from_object({}) is None
+        assert (
+            ebs_adapter.artifact_instance_from_object(
+                {"metadata": {"annotations": {"ebs.io/artifacts": "default"}}}
+            )
+            is None
         )

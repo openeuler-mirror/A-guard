@@ -225,9 +225,8 @@ def resolve_artifact_url(url, gateway):
     """
     将 artifact:// 地址解析为 Artifact Manager 的 HTTP 地址。
 
-    artifact://{instance}/repositories/... -> {gateway}/art-{instance}/repositories/...
+    artifact://{instance}/repositories/... -> {gateway}/{instance}/repositories/...
     artifact:///repositories/...           -> {gateway}/repositories/...
-    instance 为空或 default 时不加 /art- 前缀。
     """
     if not url:
         return url
@@ -238,44 +237,72 @@ def resolve_artifact_url(url, gateway):
 
     rest = str(url)[len(prefix):]
     instance, _, path = rest.partition("/")
-    if instance in ("", "default"):
+    if not instance:
         return f"{gateway}/{path}"
-    return f"{gateway}/art-{instance}/{path}"
+    return f"{gateway}/{instance}/{path}"
 
 
-def job_log_url(gateway, project, job):
+ARTIFACT_INSTANCE_ANNOTATION = "ebs.io/artifacts"
+
+
+def artifact_instance_from_object(obj):
+    """
+    从工程或 Job 对象的 metadata.annotations 解析 Artifact Manager 实例名。
+    """
+    if not isinstance(obj, dict):
+        return None
+    metadata = obj.get("metadata") or {}
+    annotations = metadata.get("annotations") or {}
+    instance = str(annotations.get(ARTIFACT_INSTANCE_ANNOTATION) or "").strip()
+    if instance in ("", "default"):
+        return None
+    return instance
+
+
+def artifact_root_url(gateway, instance=None):
+    """
+    生成 Artifact Manager 地址前缀，带实例名时形如 ``{gateway}/{instance}``。
+    """
+    root = str(gateway or "").rstrip("/")
+    instance = str(instance or "").strip().strip("/")
+    if instance in ("", "default"):
+        return root
+    return f"{root}/{quote(instance, safe='')}"
+
+
+def job_log_url(gateway, project, job, instance=None):
     """
     生成 Artifact Manager 公开只读日志地址。
     """
-    root = str(gateway or "").rstrip("/")
+    root = artifact_root_url(gateway, instance)
     return (
         f"{root}/artifacts/v1/projects/{quote(str(project), safe='')}"
         f"/jobs/{quote(str(job), safe='')}/logs/content"
     )
 
 
-def job_artifacts_url(gateway, project, job):
+def job_artifacts_url(gateway, project, job, instance=None):
     """
     生成 Job artifacts 列表公开只读地址。
 
     只到 ``/artifacts`` 这一级，不包含具体 artifact id 与 ``/content``，
     供外部服务（如 sbom license 检查）自行枚举并下载产物。
     """
-    root = str(gateway or "").rstrip("/")
+    root = artifact_root_url(gateway, instance)
     return (
         f"{root}/artifacts/v1/projects/{quote(str(project), safe='')}"
         f"/jobs/{quote(str(job), safe='')}/artifacts"
     )
 
 
-def job_artifact_content_url(gateway, project, job, artifact_id):
+def job_artifact_content_url(gateway, project, job, artifact_id, instance=None):
     """
     生成 Job 单个产物内容的公开只读地址。
 
-    形如 ``{gateway}/artifacts/v1/projects/{project}/jobs/{job}
+    形如 ``{gateway}/{instance}/artifacts/v1/projects/{project}/jobs/{job}
     /artifacts/{artifact_id}/content``，供外部服务直接下载该产物。
     """
-    root = str(gateway or "").rstrip("/")
+    root = artifact_root_url(gateway, instance)
     return (
         f"{root}/artifacts/v1/projects/{quote(str(project), safe='')}"
         f"/jobs/{quote(str(job), safe='')}"
@@ -284,6 +311,7 @@ def job_artifact_content_url(gateway, project, job, artifact_id):
 
 
 __all__ = (
+    "ARTIFACT_INSTANCE_ANNOTATION",
     "to_legacy_project_status",
     "to_legacy_package_status",
     "unknown_statuses",
@@ -291,6 +319,8 @@ __all__ = (
     "parse_job_payload",
     "legacy_build",
     "legacy_jobs",
+    "artifact_instance_from_object",
+    "artifact_root_url",
     "resolve_artifact_url",
     "job_log_url",
     "job_artifacts_url",

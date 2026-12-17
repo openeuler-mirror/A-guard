@@ -1,4 +1,6 @@
 import pytest
+from api import eulermaker as eulermaker_module
+from api.eulermaker import EulerMakerApiError
 from core import ebs_project
 from core.build import EbsBuildVerify
 
@@ -227,3 +229,94 @@ class TestBuildSpecs:
             {"package": "kernel", "ref": "pr-ref"},
             {"package": "glibc", "ref": "branch-ref"},
         ]
+
+
+def _make_job(name="job-1", spec_name="kernel"):
+    return {
+        "metadata": {
+            "name": name,
+            "labels": {
+                "ebs.io/spec-name": spec_name,
+                "ebs.io/package-name": spec_name,
+            },
+        },
+        "status": {"phase": "Succeeded", "result": {"status": "Succeeded"}},
+    }
+
+
+def _make_detail_verifier(ebs):
+    verifier = make_verifier(ebs=ebs)
+    verifier._build_projects = {"b1": "proj"}
+    verifier._record_build_ids = lambda build_ids: None
+    return verifier
+
+
+class TestQueryProjectDetailResult:
+    @pytest.fixture(autouse=True)
+    def _no_sleep(self, monkeypatch):
+        monkeypatch.setattr(eulermaker_module.time, "sleep", lambda seconds: None)
+
+    def test_list_build_jobs_transient_error_is_retried(self):
+        class FlakyEbs(FakeEbs):
+            public_gateway = "https://gw"
+
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def list_build_jobs(self, project, build_id):
+                self.calls += 1
+                if self.calls < 3:
+                    raise EulerMakerApiError("boom", status_code=503)
+                return [_make_job()]
+
+            def get_artifact_instance(self, project):
+                return "art-02"
+
+        ebs = FlakyEbs()
+        verifier = _make_detail_verifier(ebs)
+        detail = verifier.query_project_detail_result(
+            [{"package": "kernel", "result": "success"}], ["b1"]
+        )
+        assert detail[0]["result"] == "success"
+        assert ebs.calls == 3
+        assert detail[0]["log_url"].startswith(
+            "https://gw/art-02/artifacts/v1/projects/proj/jobs/job-1/"
+        )
+
+    def test_list_build_jobs_exhausted_error_is_not_marked_failed(self):
+        class FailingEbs(FakeEbs):
+            public_gateway = "https://gw"
+
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def list_build_jobs(self, project, build_id):
+                self.calls += 1
+                raise EulerMakerApiError("boom", status_code=503)
+
+        ebs = FailingEbs()
+        verifier = _make_detail_verifier(ebs)
+        with pytest.raises(EulerMakerApiError, match="boom"):
+            verifier.query_project_detail_result(
+                [{"package": "kernel", "result": "success"}], ["b1"]
+            )
+        assert ebs.calls == eulermaker_module._METADATA_RETRY_ATTEMPTS
+
+    def test_artifact_instance_failure_only_omits_log_url(self):
+        class FailingInstanceEbs(FakeEbs):
+            public_gateway = "https://gw"
+
+            def list_build_jobs(self, project, build_id):
+                return [_make_job()]
+
+            def get_artifact_instance(self, project):
+                raise EulerMakerApiError("forbidden", status_code=403)
+
+        verifier = _make_detail_verifier(FailingInstanceEbs())
+        detail = verifier.query_project_detail_result(
+            [{"package": "kernel", "result": "success"}], ["b1"]
+        )
+        assert detail[0]["result"] == "success"
+        assert "log_url" not in detail[0]

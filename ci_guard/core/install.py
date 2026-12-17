@@ -15,7 +15,7 @@ import shutil
 
 import constant
 from api.atomgit import Atomgit
-from api.eulermaker import EulermakerApi, EulerMakerApiError
+from api.eulermaker import EulermakerApi, EulerMakerApiError, call_with_retry
 from command import command
 from conf import config
 from logger import logger
@@ -662,7 +662,12 @@ gpgcheck=0
         """
         try:
             project = self._project_of(build_id)
-            build_info = self._ebs.get_build_info_or_none(project, build_id)
+            build_info = call_with_retry(
+                lambda project=project, build_id=build_id: self._ebs.get_build_info_or_none(
+                    project, build_id
+                ),
+                f"get BuildInfo for build {build_id} in project {project}",
+            )
         except (EulerMakerApiError, RuntimeError) as error:
             logger.warning(f"Failed to get BuildInfo for build {build_id}: {error}")
             return False
@@ -695,7 +700,12 @@ gpgcheck=0
             build_count = 0
             try:
                 project = self._project_of(build_id)
-                jobs = self._ebs.list_build_jobs(project, build_id)
+                jobs = call_with_retry(
+                    lambda project=project, build_id=build_id: self._ebs.list_build_jobs(
+                        project, build_id
+                    ),
+                    f"list jobs for build {build_id} in project {project}",
+                )
             except (EulerMakerApiError, RuntimeError) as error:
                 logger.error(f"Failed to list jobs for build {build_id}: {error}")
                 failures += 1
@@ -712,7 +722,12 @@ gpgcheck=0
                     or ""
                 )
                 try:
-                    artifacts = self._ebs.list_job_artifacts(project, job_name)
+                    artifacts = call_with_retry(
+                        lambda project=project, job_name=job_name: self._ebs.list_job_artifacts(
+                            project, job_name
+                        ),
+                        f"list artifacts for job {job_name} in project {project}",
+                    )
                 except EulerMakerApiError as error:
                     # 部分 Job（如准备/校验类）可能没有产物列表，不能直接判失败；
                     # 真正的产物缺失由最终下载数量与 rpm 下载失败数兜底
