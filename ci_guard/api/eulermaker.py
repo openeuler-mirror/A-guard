@@ -37,6 +37,9 @@ API_PREFIX = "/apis/ebs/v1"
 ARTIFACT_PREFIX = "/artifacts/v1"
 
 _RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+_CREATE_BUILD_ATTEMPTS = 4
+_METADATA_RETRY_ATTEMPTS = 3
+_METADATA_RETRY_WAIT = 2
 _REQUIRED_OPERATIONS = frozenset(
     {
         "postBuildsList",
@@ -122,6 +125,36 @@ class EulerMakerApiError(RuntimeError):
         super().__init__(detail)
 
 
+def _is_transient_error(error):
+    return error.status_code is None or error.status_code in _RETRY_STATUS
+
+
+def call_with_retry(
+    func,
+    description,
+    attempts=_METADATA_RETRY_ATTEMPTS,
+    wait=_METADATA_RETRY_WAIT,
+):
+    """
+    对 EulerMaker 元数据查询补充业务层重试。
+
+    底层 _request 已做请求级重试，这里在其耗尽后再做一轮退避重试，
+    仅重试网络异常/5xx/429 等瞬时错误，4xx 业务错误立即抛出。
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return func()
+        except EulerMakerApiError as error:
+            if not _is_transient_error(error) or attempt >= attempts:
+                raise
+            delay = min(wait * (2 ** (attempt - 1)), 10)
+            logger.warning(
+                f"{description} failed (attempt {attempt}/{attempts}): {error}, "
+                f"retry in {delay}s"
+            )
+            time.sleep(delay)
+
+
 class EulermakerApi:
     """
     EulerMaker Gateway 客户端。
@@ -167,6 +200,7 @@ class EulermakerApi:
         self._token = self._static_token or None
         self._token_expires_at = 0.0 if not self._static_token else time.time() + 3600
         self._session = requests.Session()
+        self._artifact_instances = {}
 
     # ------------------------------------------------------------------
     # 认证
@@ -343,6 +377,42 @@ class EulermakerApi:
         )
 
     # ------------------------------------------------------------------
+    # Project
+    # ------------------------------------------------------------------
+    def get_project_or_none(self, project):
+        return self._request(
+            "get",
+            f"{API_PREFIX}/projects/{quote(str(project), safe='')}",
+            auth=False,
+            allow_404=True,
+        )
+
+    def get_artifact_instance(self, project):
+        """
+        解析工程使用的 Artifact Manager 实例名。
+
+        实例名来自工程注解 ``ebs.io/artifacts``（如 ``art-02``），
+        未配置或为 ``default`` 时返回 None，沿用默认实例地址。
+        """
+        key = str(project)
+        if key in self._artifact_instances:
+            return self._artifact_instances[key]
+        project_obj = self.get_project_or_none(key)
+        metadata = (project_obj or {}).get("metadata") or {}
+        annotations = metadata.get("annotations") or {}
+        instance = str(annotations.get("ebs.io/artifacts") or "").strip()
+        if instance in ("", "default"):
+            instance = None
+        self._artifact_instances[key] = instance
+        return instance
+
+    def _artifact_prefix(self, artifact_instance):
+        instance = str(artifact_instance or "").strip().strip("/")
+        if instance and instance != "default":
+            return f"/{quote(instance, safe='')}"
+        return ""
+
+    # ------------------------------------------------------------------
     # Build / BuildInfo
     # ------------------------------------------------------------------
     def create_build(self, project, payload):
@@ -357,23 +427,41 @@ class EulermakerApi:
             f"{API_PREFIX}/projects/{quote(str(project), safe='')}/builds"
         )
         build_name = ((payload or {}).get("metadata") or {}).get("name")
-        try:
-            return self._request("post", path, json_body=payload, retries=1)
-        except EulerMakerApiError as error:
-            if error.status_code is not None and error.status_code < 500:
-                raise
-            logger.warning(
-                f"Create build {build_name} outcome unknown ({error}), "
-                "checking whether it was created"
-            )
-            if build_name:
-                existing = self.get_build_or_none(project, build_name)
-                if existing:
-                    logger.info(
-                        f"Build {build_name} already exists after unknown result, reuse it"
+        last_error = None
+        for attempt in range(1, _CREATE_BUILD_ATTEMPTS + 1):
+            try:
+                return self._request("post", path, json_body=payload, retries=1)
+            except EulerMakerApiError as error:
+                last_error = error
+                status = error.status_code
+                if (
+                    status is not None
+                    and 400 <= status < 500
+                    and status not in (409, 429)
+                ):
+                    raise
+                if status != 429 and build_name:
+                    logger.warning(
+                        f"Create build {build_name} outcome unknown ({error}), "
+                        "checking whether it was created"
                     )
-                    return existing
-            return self._request("post", path, json_body=payload, retries=1)
+                    existing = self.get_build_or_none(project, build_name)
+                    if existing:
+                        logger.info(
+                            f"Build {build_name} already exists after unknown "
+                            "result, reuse it"
+                        )
+                        return existing
+                if attempt >= _CREATE_BUILD_ATTEMPTS:
+                    raise
+                delay = min(_METADATA_RETRY_WAIT * (2 ** (attempt - 1)), 10)
+                logger.warning(
+                    f"Create build {build_name} failed "
+                    f"(attempt {attempt}/{_CREATE_BUILD_ATTEMPTS}): {error}, "
+                    f"retry in {delay}s"
+                )
+                time.sleep(delay)
+        raise last_error
 
     def get_build(self, project, name, include_fields=None):
         params = {"includeFields": include_fields} if include_fields else None
@@ -465,10 +553,16 @@ class EulermakerApi:
     # ------------------------------------------------------------------
     # Artifact Manager（公开只读）
     # ------------------------------------------------------------------
-    def list_job_artifacts(self, project, job):
+    def list_job_artifacts(self, project, job, artifact_instance=None):
+        instance = (
+            artifact_instance
+            if artifact_instance is not None
+            else self.get_artifact_instance(project)
+        )
         response = self._request(
             "get",
-            f"{ARTIFACT_PREFIX}/projects/{quote(str(project), safe='')}"
+            f"{self._artifact_prefix(instance)}{ARTIFACT_PREFIX}/projects/"
+            f"{quote(str(project), safe='')}"
             f"/jobs/{quote(str(job), safe='')}/artifacts",
             auth=False,
         )
@@ -476,13 +570,21 @@ class EulermakerApi:
             return response.get("items") or []
         return response or []
 
-    def download_artifact(self, project, job, artifact_id, dest_path):
-        return self.download_url(
-            f"{self.gateway}{ARTIFACT_PREFIX}/projects/"
-            f"{quote(str(project), safe='')}/jobs/{quote(str(job), safe='')}"
-            f"/artifacts/{quote(str(artifact_id), safe='')}/content",
-            dest_path,
+    def download_artifact(
+        self, project, job, artifact_id, dest_path, artifact_instance=None
+    ):
+        instance = (
+            artifact_instance
+            if artifact_instance is not None
+            else self.get_artifact_instance(project)
         )
+        url = (
+            f"{self.gateway}{self._artifact_prefix(instance)}"
+            f"{ARTIFACT_PREFIX}/projects/"
+            f"{quote(str(project), safe='')}/jobs/{quote(str(job), safe='')}"
+            f"/artifacts/{quote(str(artifact_id), safe='')}/content"
+        )
+        return self.download_url(url, dest_path)
 
     def download_url(self, url, dest_path, retries=3):
         """

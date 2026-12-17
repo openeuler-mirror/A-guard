@@ -16,7 +16,7 @@ from pathlib import Path
 import constant
 import requests
 import yaml
-from api.eulermaker import EulermakerApi, EulerMakerApiError
+from api.eulermaker import EulermakerApi, EulerMakerApiError, call_with_retry
 from conf import config
 from logger import logger
 from requests.exceptions import RequestException
@@ -115,12 +115,37 @@ class CheckLicense:
             logger.info(
                 f"Collecting rpm artifacts of build {build_id} in project {project}"
             )
-            for job in api.list_build_jobs(project, build_id):
+            project_instance = getattr(api, "get_artifact_instance", None)
+            project_instance = (
+                call_with_retry(
+                    lambda api=api, project=project: api.get_artifact_instance(project),
+                    f"get artifact instance for project {project}",
+                )
+                if callable(project_instance)
+                else None
+            )
+            jobs = call_with_retry(
+                lambda api=api, project=project, build_id=build_id: api.list_build_jobs(
+                    project, build_id
+                ),
+                f"list jobs for build {build_id} in project {project}",
+            )
+            for job in jobs:
                 job_name = (job.get("metadata") or {}).get("name")
                 if not job_name:
                     logger.warning(f"Job without metadata.name in build {build_id}")
                     continue
-                for artifact in api.list_job_artifacts(project, job_name):
+                job_instance = (
+                    ebs_adapter.artifact_instance_from_object(job)
+                    or project_instance
+                )
+                artifacts = call_with_retry(
+                    lambda api=api, project=project, job_name=job_name: api.list_job_artifacts(
+                        project, job_name
+                    ),
+                    f"list artifacts for job {job_name} in project {project}",
+                )
+                for artifact in artifacts:
                     filename = artifact.get("fileName") or ""
                     artifact_id = artifact.get("id")
                     # 二进制包与源码包都要检查 license
@@ -132,7 +157,11 @@ class CheckLicense:
                         )
                         continue
                     url = ebs_adapter.job_artifact_content_url(
-                        api.public_gateway, project, job_name, artifact_id
+                        api.public_gateway,
+                        project,
+                        job_name,
+                        artifact_id,
+                        job_instance,
                     )
                     if url in seen:
                         continue
